@@ -1,0 +1,17 @@
+{
+  "f2c": {
+    "url": "https://netlib.org/f2c/src.tgz",
+    "filename": "f2c-src.tgz",
+    "sha256": "b2824a6f7b75ffe0193ce9ba55463191a7af7c2ffe10e371e372451e2b527e09"
+  },
+  "spicelib": {
+    "url": "https://naif.jpl.nasa.gov/pub/naif/toolkit/FORTRAN/MacIntel_OSX_gfortran_64bit/packages/toolkit.tar.Z",
+    "filename": "naif-toolkit-N0067.tar.Z",
+    "sha256": "ccb0af5f1e23b7f6057e65aa3cab618dd6789faebd3c3017834660dc7adb9095"
+  },
+  "cspice": {
+    "url": "https://naif.jpl.nasa.gov/pub/naif/toolkit/C/MacM1_OSX_clang_64bit/packages/cspice.tar.Z",
+    "filename": "naif-cspice-N0067.tar.Z",
+    "sha256": "0deae048443e11ca4d093cac651d9785d4f2594631a183d85a3d58949f4d0aa9"
+  }
+}

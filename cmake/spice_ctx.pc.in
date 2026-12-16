@@ -1,0 +1,11 @@
+prefix=@SPICE_PC_PREFIX@
+exec_prefix=${prefix}
+libdir=@SPICE_PC_LIBDIR@
+includedir=@SPICE_PC_INCLUDEDIR@
+
+Name: spice_ctx
+Description: Thread-safe, explicit-context, mmap-backed C build of NAIF SPICE (SPICELIB + full CSPICE API)
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lspicectx
+Libs.private: @SPICE_PC_LIBS_PRIVATE@
+Cflags: -I${includedir}

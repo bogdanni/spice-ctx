@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Ninja
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y ninja-build
+          else
+            brew install ninja
+          fi
+
+      - name: Fetch and verify pinned upstream sources
+        run: python3 scripts/fetch_upstream.py
+
+      - name: Configure & build (Release + LTO)
+        run: |
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Run Release concurrency & regression suite
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify CMake install, pkg-config, and C/C++ headers
+        run: |
+          cmake --install build --prefix "$PWD/build/install-smoke"
+          PKG_DIR=$(find "$PWD/build/install-smoke" -name spice_ctx.pc -exec dirname {} \; | head -n1)
+          PKG_CONFIG_PATH="$PKG_DIR" pkg-config --cflags --libs spice_ctx
+          cat <<'EOF' > build/smoke.c
+          #include "spice_ctx.h"
+          #include <math.h>
+          #include <string.h>
+          int main(void) {
+              SpiceContext *ctx = spice_ctx_new();
+              if (!ctx) return 1;
+              SpiceDouble v = 7.25, out = 0.0;
+              SpiceInt n = 0;
+              SpiceBoolean found = SPICEFALSE;
+              spice_pdpool(ctx, "SMOKE_KEY", 1, &v);
+              if (spice_failed(ctx)) return 1;
+              SpiceContext *clone = spice_ctx_clone(ctx);
+              if (!clone) return 1;
+              spice_gdpool(clone, "SMOKE_KEY", 0, 1, &n, &out, &found);
+              if (spice_failed(clone)) return 1;
+              const char *ver = spice_tkvrsn(clone, "TOOLKIT");
+              SpiceDouble vec[3] = {0.0, 1.0, 0.0}, r = 0.0, lon = 0.0, lat = 0.0;
+              spice_reclat(clone, vec, &r, &lon, &lat);
+              SpiceChar cbuf[SPICE_CELL_CTRLSZ + 2][16];
+              SpiceCell ccell = { SPICE_CHR, 16, 2, 0, SPICETRUE, SPICEFALSE, SPICEFALSE,
+                                  (void *)cbuf, (void *)(cbuf + SPICE_CELL_CTRLSZ) };
+              spice_scard(clone, 0, &ccell);
+              SPICE_CELL_SET_C("SOLO", 0, &ccell);
+              char got_c[16] = "";
+              SPICE_CELL_GET_C(&ccell, 0, sizeof(got_c), got_c);
+              int ok = found && n == 1 && out == 7.25 &&
+                       ver && strcmp(ver, "CSPICE_N0067") == 0 &&
+                       strcmp(got_c, "SOLO") == 0 &&
+                       fabs(r - 1.0) < 1e-15 && fabs(lon - spice_halfpi(clone)) < 1e-15;
+              spice_ctx_free(clone);
+              spice_ctx_free(ctx);
+              return ok ? 0 : 1;
+          }
+          EOF
+          CFLAGS=$(PKG_CONFIG_PATH="$PKG_DIR" pkg-config --cflags spice_ctx)
+          LIBS=$(PKG_CONFIG_PATH="$PKG_DIR" pkg-config --libs spice_ctx)
+          LIBDIR=$(PKG_CONFIG_PATH="$PKG_DIR" pkg-config --variable=libdir spice_ctx)
+          cc -std=c11 -Wall -Wextra -Werror build/smoke.c $CFLAGS $LIBS -Wl,-rpath,"$LIBDIR" -o build/smoke_c
+          c++ -std=c++17 -Wall -Wextra -Werror -x c++ build/smoke.c $CFLAGS $LIBS -Wl,-rpath,"$LIBDIR" -o build/smoke_cpp
+          ./build/smoke_c
+          ./build/smoke_cpp
+
+      - name: Configure & build (ThreadSanitizer + zero-globals gate)
+        run: |
+          cmake -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSPICE_CTX_TSAN=ON
+          cmake --build build-tsan --target test_concurrency
+          ctest --test-dir build-tsan --output-on-failure
+
+      - name: Configure & build (ASan + UBSan)
+        run: |
+          cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DSPICE_CTX_ASAN=ON
+          cmake --build build-asan --target test_concurrency
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ctest --test-dir build-asan -R test_concurrency --output-on-failure

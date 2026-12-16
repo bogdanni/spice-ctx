@@ -1,0 +1,192 @@
+name: Build release shared libraries
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Platform to build
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - macos-arm64
+          - macos-x64
+          - linux-x64
+          - linux-arm64
+          - windows-x64
+          - windows-arm64
+      source_commit:
+        description: Full 40-char source commit SHA (defaults to current branch HEAD)
+        required: false
+        default: ''
+        type: string
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON((inputs.target == '' || inputs.target == 'all') && '["macos-arm64","macos-x64","linux-x64","linux-arm64","windows-x64","windows-arm64"]' || format('["{0}"]', inputs.target)) }}
+    runs-on: ${{ fromJSON('{"macos-arm64":"macos-latest","macos-x64":"macos-15-intel","linux-x64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","windows-x64":"windows-2025-vs2026","windows-arm64":"windows-11-vs2026-arm"}')[matrix.target] }}
+    timeout-minutes: 45
+    env:
+      OUTPUT_DIR: ${{ github.workspace }}/build/release-libraries
+      TARGET: ${{ matrix.target }}
+      SOURCE_COMMIT: ${{ inputs.source_commit != '' && inputs.source_commit || github.sha }}
+      WORKFLOW_COMMIT: ${{ github.workflow_sha }}
+      WORKFLOW_REF: ${{ github.workflow_ref }}
+      PYTHONUTF8: '1'
+    steps:
+      - name: Require an immutable source revision
+        shell: bash
+        run: '[[ "$SOURCE_COMMIT" =~ ^[0-9a-fA-F]{40}$ ]]'
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source_commit != '' && inputs.source_commit || github.sha }}
+          path: src
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install Ninja on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: brew install ninja
+
+      - name: Set up Windows LLVM-MinGW
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $Version = '20261202'
+          $Arch, $Hash = if ('${{ runner.arch }}' -eq 'ARM64') {
+              'aarch64', 'cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a'
+          } else {
+              'x86_64', '89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158'
+          }
+          $Name = "llvm-mingw-$Version-ucrt-$Arch"
+          $Archive = Join-Path $env:RUNNER_TEMP "$Name.zip"
+          Invoke-WebRequest "https://github.com/mstorsjo/llvm-mingw/releases/download/$Version/$Name.zip" -OutFile $Archive
+          if ((Get-FileHash $Archive -Algorithm SHA256).Hash -ne $Hash) {
+              throw "LLVM-MinGW archive checksum mismatch"
+          }
+          tar.exe -xf $Archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { throw "LLVM-MinGW extraction failed" }
+          "LLVM_MINGW_ROOT=$(Join-Path $env:RUNNER_TEMP $Name)" >> $env:GITHUB_ENV
+
+      - name: Fetch and verify pinned upstream sources
+        shell: bash
+        run: python src/scripts/fetch_upstream.py
+
+      - name: Build and verify macOS or Windows library
+        if: ${{ !startsWith(matrix.target, 'linux-') }}
+        shell: bash
+        run: python src/scripts/build_release.py "$TARGET" --output "$OUTPUT_DIR"
+
+      - name: Build and verify Linux library with glibc 2.17
+        if: startsWith(matrix.target, 'linux-')
+        shell: bash
+        run: |
+          case "$TARGET" in
+            linux-x64)
+              platform=linux/amd64
+              image=quay.io/pypa/manylinux2014_x86_64@sha256:296069bc05d85275248f168f6e3b34ba8aa06181b67e40cd7447c64d56d3a851
+              ;;
+            linux-arm64)
+              platform=linux/arm64
+              image=quay.io/pypa/manylinux2014_aarch64@sha256:fea7d0d1d7be3e1390df8a2b446fcd8c2a5af987fe3e10bdde0d898ba65511e1
+              ;;
+          esac
+          mkdir -p "$OUTPUT_DIR"
+          docker run --rm --platform "$platform" --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE/src:/src:ro" \
+            -v "$OUTPUT_DIR:/output" \
+            --env SOURCE_REVISION="$SOURCE_COMMIT" \
+            --env WORKFLOW_COMMIT="$WORKFLOW_COMMIT" \
+            --env WORKFLOW_REF="$WORKFLOW_REF" \
+            --env GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            --env GITHUB_SERVER_URL="$GITHUB_SERVER_URL" \
+            --env GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            --env GITHUB_RUN_ID="$GITHUB_RUN_ID" \
+            "$image" \
+            /opt/python/cp313-cp313/bin/python3 /src/scripts/build_release.py "$TARGET" --output /output
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: spicectx-${{ matrix.target }}
+          path: build/release-libraries/artifacts/${{ matrix.target }}/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Preserve failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: spicectx-${{ matrix.target }}-diagnostics
+          path: build/release-libraries/validation/${{ matrix.target }}/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: spicectx-*
+          path: dist/raw
+
+      - name: Package release archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          for target in macos-arm64 macos-x64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
+            src="dist/raw/spicectx-${target}"
+            test -d "$src"
+            stage="dist/stage/spicectx-${target}"
+            mkdir -p "$stage"
+            case "$target" in
+              macos-*)   lib="libspicectx.dylib" ;;
+              linux-*)   lib="libspicectx.so" ;;
+              windows-*) lib="spicectx.dll" ;;
+            esac
+            cp "$src/$lib" LICENSE THIRD_PARTY_NOTICES.md "$src/builds.json" "$stage/"
+            cp -R "$src/include" "$stage/include"
+            if [[ "$target" == windows-* ]]; then
+              (cd dist/stage && zip -qr "../release/spicectx-${target}.zip" "spicectx-${target}")
+            else
+              tar -C dist/stage -czf "dist/release/spicectx-${target}.tar.gz" "spicectx-${target}"
+            fi
+          done
+          (cd dist/release && sha256sum spicectx-* > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --clobber dist/release/*
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes \
+              dist/release/*
+          fi

@@ -1,0 +1,58 @@
+#ifndef SPICE_CTX_INTERNAL_H
+#define SPICE_CTX_INTERNAL_H
+
+#include <stdint.h>
+
+#include "f2c_rt.h"
+#include "dynframe_cache.h"
+#include "name_cache.h"
+#include "time_cache.h"
+#include "spice_ctx_slots.h"
+
+#if defined(__GNUC__) || defined(__clang__)
+#define SCTX_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define SCTX_NOINLINE __declspec(noinline)
+#else
+#define SCTX_NOINLINE
+#endif
+
+typedef struct {
+    void *fn[8];
+} SpiceGfFuncs;
+
+struct SpiceContext {
+    /* Hottest per-call fields packed at the front of SpiceContext for locality: */
+    logical err_return;       /* (err_failed && err_action == 3) */
+    logical err_failed;       /* SETERR/FAILED error flag */
+    integer err_action;       /* PUTACT/GETACT action code (5 = DEFAULT) */
+    int trace_off;
+    SpiceNameCache *name_cache;
+    SpiceDynFrameCache *dyn_cache;
+    SpiceTimeCache *time_cache;
+    int gf_search_depth;
+    int gf_cb_depth;
+    int gf_search_cb_base;
+    int in_errdev_io;
+    /* Less frequently accessed metadata and hoisted wrapper buffers: */
+    uint64_t gf_sigint_ack;
+    SpiceGfFuncs gf_funcs;
+    /* Hoisted state from CSPICE's 4 stateful C wrappers (zero TLS): */
+    int alloc_count;
+    int zzerrorinit_done;
+    /* Per-context command-line storage (replaces zzgetcml_c static globals): */
+    int cml_argc;
+    int cml_set;
+    char **cml_argv;
+    char tkvrsn_buf[256];
+    char zzerror_buf[4048];
+    SPICE_CTX_STATE_FIELDS
+    F2cRuntime f2c;
+};
+
+int sctx_trcoff_(SpiceContext *ctx);
+int sctx_gf_sigint_acquire(void);
+int sctx_gf_sigint_release(void);
+uint64_t sctx_gf_sigint_gen(void);
+
+#endif /* SPICE_CTX_INTERNAL_H */
