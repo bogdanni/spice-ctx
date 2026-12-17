@@ -259,6 +259,7 @@ endif()
 set(RUNTIME_SOURCES
     runtime/mmap_cache.c
     runtime/f2c_rt.c
+    runtime/daf_readers.c
     runtime/dynframe_cache.c
     runtime/name_cache.c
     runtime/time_cache.c

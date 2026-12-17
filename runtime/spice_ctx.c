@@ -6,13 +6,11 @@
 #endif
 
 #include "spice_ctx_internal.h"
-#include "mmap_cache.h"
 #include "spice_spicelib_decls.h"
 #include "spice_ctx.h"
 
 #include <ctype.h>
 #include <float.h>
-#include <math.h>
 
 static void ctx_destroy(SpiceContext *ctx);
 
@@ -145,141 +143,6 @@ int sctx_getact_(SpiceContext *ctx, integer *action) {
     return 0;
 }
 
-static SCTX_NOINLINE int dafgda_slow(SpiceContext *ctx, integer *handle,
-                                     integer *baddr, integer *eaddr, doublereal *data) {
-    return sctx_dafgda_uncached_(ctx, handle, baddr, eaddr, data);
-}
-
-int sctx_dafgda_(SpiceContext *ctx, integer *handle, integer *baddr, integer *eaddr,
-                 doublereal *data) {
-    if (sctx_return_(ctx)) return 0;
-    integer b = *baddr;
-    integer e = *eaddr;
-    if (b >= 1 && b <= e) {
-        const SpiceMmapEntry *mm = f2c_rt_lookup_ro_daf(&ctx->f2c, (int)(*handle));
-        if (mm && mm->data) {
-            /* Restrict fast path to complete 1024-byte DAF physical records so
-             * truncated trailing records fall back to ZZDAFGDR/DAFGDA zero-fill. */
-            size_t usable_size = mm->size & ~(size_t)1023u;
-            size_t b0 = (size_t)(uint32_t)(b - 1);
-            size_t count = (size_t)(uint32_t)e - (size_t)(uint32_t)b + 1u;
-            if (b0 <= SIZE_MAX / sizeof(doublereal) &&
-                count <= SIZE_MAX / sizeof(doublereal)) {
-                size_t start_off = b0 * sizeof(doublereal);
-                size_t nbytes = count * sizeof(doublereal);
-                if (start_off <= usable_size && nbytes <= usable_size - start_off) {
-                    memcpy(data, mm->data + start_off, nbytes);
-                    return 0;
-                }
-            }
-        }
-    }
-    return dafgda_slow(ctx, handle, baddr, eaddr, data);
-}
-
-/* Direct read-only DAF mmap fast path for SPK Type 2 / Type 3 Chebyshev records.
- * Reads the 4-double segment metadata and target record in one handle lookup,
- * producing bit-for-bit identical record[] bytes to SPKR02/SPKR03.
- * Returns:  1 on fast-path hit,
- *           0 on ordinary miss (fall back to uncached SPICELIB reader),
- *          -1 when segment metadata or record index is unrepresentable in int32. */
-static inline int spkr_cheb_fast(SpiceContext *ctx, integer handle,
-                                 const doublereal *descr, doublereal et,
-                                 doublereal *record) {
-    const SpiceMmapEntry *mm = f2c_rt_lookup_ro_daf(&ctx->f2c, (int)handle);
-    if (!mm || !mm->data) return 0;
-    size_t usable_size = mm->size & ~(size_t)1023u;
-    integer begin, end;
-    memcpy(&begin, (const char *)(descr + 2) + 4 * sizeof(integer), sizeof(integer));
-    memcpy(&end,   (const char *)(descr + 2) + 5 * sizeof(integer), sizeof(integer));
-    if (begin < 1 || end < 4 || end - 3 < begin) return 0;
-    uint64_t tail_off64 = (uint64_t)(uint32_t)(end - 4) * sizeof(doublereal);
-    if (tail_off64 > (uint64_t)usable_size ||
-        4u * sizeof(doublereal) > (uint64_t)usable_size - tail_off64) {
-        return 0;
-    }
-
-    doublereal tail[4];
-    memcpy(tail, mm->data + (size_t)tail_off64, sizeof(tail));
-    doublereal init = tail[0];
-    doublereal intlen = tail[1];
-    doublereal recsiz_d = tail[2];
-    doublereal nrec_d = tail[3];
-    if (!isfinite(init) || !isfinite(intlen) || intlen <= 0.0 ||
-        !isfinite(recsiz_d) || !isfinite(nrec_d) ||
-        recsiz_d < -2147483647.0 || recsiz_d > 2147483647.0 ||
-        nrec_d < -2147483647.0 || nrec_d > 2147483647.0) {
-        return -1;
-    }
-    doublereal raw = (et - init) / intlen;
-    if (!(raw >= -2147483647.0 && raw <= 2147483646.0)) {
-        return -1;
-    }
-    if (recsiz_d < 1.0 || nrec_d < 1.0 || raw <= -1.0) {
-        /* Representable in int32; delegate to uncached reader for exact SPICE error. */
-        return 0;
-    }
-    integer recsiz = (integer)recsiz_d;
-    integer nrec = (integer)nrec_d;
-    integer recno = (integer)raw + 1;
-    if (recno > nrec) recno = nrec;
-    if (recno < 1) return 0;
-
-    uint64_t offset_elems = (uint64_t)(uint32_t)(recno - 1) * (uint64_t)(uint32_t)recsiz;
-    uint64_t recadr0 = (uint64_t)(uint32_t)(begin - 1) + offset_elems;
-    uint64_t rec_off64 = recadr0 * sizeof(doublereal);
-    uint64_t rec_bytes64 = (uint64_t)(uint32_t)recsiz * sizeof(doublereal);
-    if (rec_off64 > (uint64_t)usable_size ||
-        rec_bytes64 > (uint64_t)usable_size - rec_off64) {
-        return 0;
-    }
-
-    record[0] = recsiz_d;
-    memcpy(record + 1, mm->data + (size_t)rec_off64, (size_t)rec_bytes64);
-    return 1;
-}
-
-static SCTX_NOINLINE int spkr_cheb_slow(SpiceContext *ctx, int is_type3, int status,
-                                        integer *handle, doublereal *descr,
-                                        doublereal *et, doublereal *record) {
-    const char *caller = is_type3 ? "SPKR03" : "SPKR02";
-    if (!isfinite(*et)) {
-        sctx_signal_error(ctx, caller, "SPICE(INVALIDVALUE)",
-                          "Epoch passed to SPK reader must be finite.");
-        return 0;
-    }
-    if (status < 0) {
-        sctx_signal_error(ctx, caller, "SPICE(VALUEOUTOFRANGE)",
-                          "SPK segment metadata or record index is out of valid range.");
-        return 0;
-    }
-    return is_type3
-        ? sctx_spkr03_uncached_(ctx, handle, descr, et, record)
-        : sctx_spkr02_uncached_(ctx, handle, descr, et, record);
-}
-
-static inline int spkr_cheb_dispatch(SpiceContext *ctx, int is_type3,
-                                     integer *handle, doublereal *descr,
-                                     doublereal *et, doublereal *record) {
-    if (sctx_return_(ctx)) return 0;
-    if (!isfinite(*et)) {
-        return spkr_cheb_slow(ctx, is_type3, 0, handle, descr, et, record);
-    }
-    int st = spkr_cheb_fast(ctx, *handle, descr, *et, record);
-    if (st > 0) return 0;
-    return spkr_cheb_slow(ctx, is_type3, st, handle, descr, et, record);
-}
-
-int sctx_spkr02_(SpiceContext *ctx, integer *handle, doublereal *descr,
-                 doublereal *et, doublereal *record) {
-    return spkr_cheb_dispatch(ctx, 0, handle, descr, et, record);
-}
-
-int sctx_spkr03_(SpiceContext *ctx, integer *handle, doublereal *descr,
-                 doublereal *et, doublereal *record) {
-    return spkr_cheb_dispatch(ctx, 1, handle, descr, et, record);
-}
-
 int sctx_zzctrchk_(SpiceContext *ctx, integer *newctr, integer *oldctr, logical *update) {
     if (sctx_return_(ctx)) return 0;
     if (newctr[0] != oldctr[0] || newctr[1] != oldctr[1]) {
@@ -372,6 +235,9 @@ int sctx_zzddhcls_(SpiceContext *ctx, integer *handle, char *arch, logical *kill
     int rc = sctx_zzddhcls_uncached_(ctx, handle, arch, kill, arch_len);
     if (!was_return && h != 0 && (was_failed || !sctx_failed_(ctx))) {
         f2c_rt_unpin_handle(&ctx->f2c, h);
+        if (ctx->ckr03_hint.hand == h)  ctx->ckr03_hint.hand = 0;
+        if (ctx->spkr09_hint.hand == h) ctx->spkr09_hint.hand = 0;
+        if (ctx->spkr19_hint.hand == h) ctx->spkr19_hint.hand = 0;
     }
     return rc;
 }

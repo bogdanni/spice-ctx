@@ -21,6 +21,13 @@ typedef struct {
     void *fn[8];
 } SpiceGfFuncs;
 
+typedef struct {
+    integer hand;
+    integer base;
+    integer count;
+    integer l_idx;
+} SpiceDafHint;
+
 struct SpiceContext {
     /* Hottest per-call fields packed at the front of SpiceContext for locality: */
     logical err_return;       /* (err_failed && err_action == 3) */
@@ -30,6 +37,9 @@ struct SpiceContext {
     SpiceNameCache *name_cache;
     SpiceDynFrameCache *dyn_cache;
     SpiceTimeCache *time_cache;
+    SpiceDafHint ckr03_hint;
+    SpiceDafHint spkr09_hint;
+    SpiceDafHint spkr19_hint;
     int gf_search_depth;
     int gf_cb_depth;
     int gf_search_cb_base;

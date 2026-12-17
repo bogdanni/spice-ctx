@@ -1476,6 +1476,304 @@ static void run_regressions(const char *tmp, int pid, const char *lsk, const cha
             CHECK(!spice_failed(ctx));
             (void)unlink(spk2);
         }
+
+        /* CK Type 3 + ckmeta/zzsclk + SCLK multi-partition regression:
+         * >250-record multi-interval Type 3 CK crossing 100/200 directory
+         * boundaries, gaps, tolerances, avflag=0/1 segments, and POOL invalidation. */
+        {
+            char sclk2[512], fk_ck[512], ck_path[512];
+            snprintf(sclk2,   sizeof(sclk2),   "%s/spice_ctx_sclk2_%d.tsc", tmp, pid);
+            snprintf(fk_ck,   sizeof(fk_ck),   "%s/spice_ctx_ckfk_%d.tf",   tmp, pid);
+            snprintf(ck_path, sizeof(ck_path), "%s/spice_ctx_ck3_%d.bc",    tmp, pid);
+
+            write_text_file(sclk2,
+                "KPL/SCLK\n\\begindata\n"
+                "SCLK_KERNEL_ID                = ( @2024-01-01/00:00:00 )\n"
+                "SCLK_DATA_TYPE_998            = ( 1 )\n"
+                "SCLK01_TIME_SYSTEM_998        = ( 2 )\n"
+                "SCLK01_N_FIELDS_998           = ( 2 )\n"
+                "SCLK01_MODULI_998             = ( 1000000 1000 )\n"
+                "SCLK01_OFFSETS_998            = ( 5 10 )\n"
+                "SCLK01_OUTPUT_DELIM_998       = ( 2 )\n"
+                "SCLK_PARTITION_START_998      = ( 0.0, 1000.0 )\n"
+                "SCLK_PARTITION_END_998        = ( 1000000.0, 5000000.0 )\n"
+                "SCLK01_COEFFICIENTS_998       = ( 0.0        7.0E+8  1.0\n"
+                "                                  1000000.0  7.00001E+8 1.0001 )\n"
+                "\\begintext\n");
+            write_text_file(fk_ck,
+                "KPL/FK\n\\begindata\n"
+                "FRAME_SYNTH_CK3_FRM           = -998000\n"
+                "FRAME_-998000_NAME            = 'SYNTH_CK3_FRM'\n"
+                "FRAME_-998000_CLASS           = 3\n"
+                "FRAME_-998000_CLASS_ID        = -998000\n"
+                "FRAME_-998000_CENTER          = -998\n"
+                "CK_-998000_SCLK               = -998\n"
+                "CK_-998000_SPK                = -998\n"
+                "\\begintext\n");
+
+            /* Build a 250-record Type 3 CK with 3 intervals:
+             *   interval 0: records 0..119   (ticks 1000..120000, step 1000; crosses rec #100 dir boundary)
+             *   gap:        120000 .. 130000 (10000 ticks)
+             *   interval 1: records 120..219 (ticks 130000..229000, step 1000; crosses rec #200 dir boundary)
+             *   gap:        229000 .. 240000 (11000 ticks)
+             *   interval 2: records 220..249 (ticks 240000..269000, step 1000)
+             * Plus a second segment for inst -998001 with avflag = FALSE. */
+            enum { NREC = 250 };
+            SpiceDouble sclkdp[NREC];
+            SpiceDouble quats[NREC][4];
+            SpiceDouble avvs[NREC][3];
+            for (int r = 0; r < NREC; r++) {
+                double tick;
+                if (r < 120) tick = 1000.0 + (double)r * 1000.0;
+                else if (r < 220) tick = 130000.0 + (double)(r - 120) * 1000.0;
+                else tick = 240000.0 + (double)(r - 220) * 1000.0;
+                sclkdp[r] = tick;
+                double half = 0.005 * (double)r;
+                quats[r][0] = cos(half);
+                quats[r][1] = 0.0;
+                quats[r][2] = 0.0;
+                quats[r][3] = sin(half);
+                avvs[r][0] = 0.0;
+                avvs[r][1] = 0.0;
+                avvs[r][2] = 0.01;
+            }
+            SpiceDouble starts[3] = { sclkdp[0], sclkdp[120], sclkdp[220] };
+            SpiceInt ckh = 0;
+            SpiceContext *ckw = spice_ctx_new();
+            CHECK(ckw != NULL);
+            spice_ckopn(ckw, ck_path, "SYNTH_CK3", 0, &ckh);
+            CHECK(!spice_failed(ckw));
+            spice_ckw03(ckw, ckh, sclkdp[0], sclkdp[NREC - 1], -998000, "J2000",
+                        SPICETRUE, "SEG_AV", NREC, sclkdp, quats, avvs, 3, starts);
+            CHECK(!spice_failed(ckw));
+            spice_ckw03(ckw, ckh, sclkdp[0], sclkdp[NREC - 1], -998001, "J2000",
+                        SPICEFALSE, "SEG_NOAV", NREC, sclkdp, quats, avvs, 3, starts);
+            CHECK(!spice_failed(ckw));
+            spice_ckcls(ckw, ckh);
+            CHECK(!spice_failed(ckw));
+            spice_ctx_free(ckw);
+
+            SpiceContext *sctx = spice_ctx_new();
+            CHECK(sctx != NULL);
+            spice_furnsh(sctx, lsk);
+            spice_furnsh(sctx, sclk);
+            spice_furnsh(sctx, sclk2);
+            spice_furnsh(sctx, fk_ck);
+            spice_furnsh(sctx, ck_path);
+            CHECK(!spice_failed(sctx));
+
+            /* SCLK TDT multi-partition + batch vs scalar exact match */
+            double s_ets[6] = {
+                7.0e8 + 5.0,
+                7.0e8 + 250.5,
+                7.0e8 + 999.0,
+                7.0e8 + 1005.0,  /* crosses into partition 2 and coeff record 2 */
+                7.0e8 + 1500.25,
+                7.0e8 + 2500.75
+            };
+            char b_out[6][32];
+            CHECK(spice_sce2s_batch(sctx, -998, 6, s_ets, 32, (char *)b_out) == 0);
+            CHECK(!spice_failed(sctx));
+            for (int i = 0; i < 6; i++) {
+                char s_one[32], d_one[32];
+                double t_c = 0.0, t_d = 0.0;
+                spice_sce2s(sctx, -998, s_ets[i], sizeof(s_one), s_one);
+                spice_sce2c(sctx, -998, s_ets[i], &t_c);
+                spice_sce2t(sctx, -998, s_ets[i], &t_d);
+                spice_scdecd(sctx, -998, t_d, sizeof(d_one), d_one);
+                CHECK(!spice_failed(sctx));
+                CHECK(strcmp(b_out[i], s_one) == 0);
+                CHECK(strcmp(d_one, s_one) == 0);
+                CHECK(fabs(t_c - t_d) <= 0.5000001);
+            }
+            /* Partition 2 string starts with "2/" */
+            CHECK(strncmp(b_out[0], "1/", 2) == 0);
+            CHECK(strncmp(b_out[4], "2/", 2) == 0);
+
+            /* Short output buffer + out-of-range error delegation */
+            char tiny[4];
+            CHECK(spice_sce2s_batch(sctx, -998, 1, s_ets, sizeof(tiny), tiny) == -1 && spice_failed(sctx));
+            spice_reset(sctx);
+            double bad_t = 0.0;
+            spice_sce2c(sctx, -998, 6.0e8, &bad_t);
+            CHECK(spice_failed(sctx));
+            spice_reset(sctx);
+
+            /* CK Type 3 directory boundaries (rec #99/#100/#199/#200), gaps, tolerances, avflag */
+            double probes[] = {
+                sclkdp[0] - 50.0,     /* before start */
+                sclkdp[0],            /* exact start */
+                sclkdp[99],           /* exact 100th record (dir boundary 1) */
+                sclkdp[99] + 250.0,   /* between 100th and 101st */
+                sclkdp[100],          /* first record of group 2 */
+                sclkdp[199],          /* exact 200th record (dir boundary 2) */
+                sclkdp[199] + 500.0,  /* between 200th and 201st */
+                120000.0 + 300.0,     /* gap, closer to left */
+                125000.0,             /* gap, exact midpoint (tie -> right) */
+                130000.0 - 300.0,     /* gap, closer to right */
+                sclkdp[NREC - 1],     /* exact end */
+                sclkdp[NREC - 1] + 50.0 /* after end */
+            };
+            for (size_t pi = 0; pi < sizeof(probes) / sizeof(probes[0]); pi++) {
+                double cm[3][3], cm_av[3][3], av[3], clkout = 0.0, clkout_av = 0.0;
+                SpiceBoolean f0 = SPICEFALSE, f_av = SPICEFALSE;
+                spice_ckgp(sctx, -998000, probes[pi], 400.0, "J2000", cm, &clkout, &f0);
+                spice_ckgpav(sctx, -998000, probes[pi], 400.0, "J2000", cm_av, av, &clkout_av, &f_av);
+                CHECK(!spice_failed(sctx) && f0 == f_av);
+                if (pi == 8) {
+                    /* Gap midpoint: tol 400 misses, tol 5000 hits right boundary (130000) */
+                    CHECK(!f0);
+                    spice_ckgp(sctx, -998000, probes[pi], 5000.0, "J2000", cm, &clkout, &f0);
+                    CHECK(!spice_failed(sctx) && f0 && clkout == 130000.0);
+                } else if (pi == 7) {
+                    CHECK(f0 && clkout == 120000.0);
+                } else if (pi == 9) {
+                    CHECK(f0 && clkout == 130000.0);
+                } else {
+                    CHECK(f0);
+                    CHECK(memcmp(cm, cm_av, sizeof(cm)) == 0);
+                    CHECK(clkout == clkout_av);
+                }
+            }
+            /* avflag=FALSE segment: ckgp succeeds, ckgpav returns not found */
+            {
+                double cm[3][3], av[3], co = 0.0;
+                SpiceBoolean f_noav = SPICEFALSE, f_needav = SPICETRUE;
+                spice_ckgp(sctx, -998001, sclkdp[50], 0.0, "J2000", cm, &co, &f_noav);
+                spice_ckgpav(sctx, -998001, sclkdp[50], 0.0, "J2000", cm, av, &co, &f_needav);
+                CHECK(!spice_failed(sctx) && f_noav && !f_needav);
+            }
+
+            /* CK frame pxform (exercises ckmeta + zzsclk + ckr03) + clone + POOL invalidation */
+            double ck_et = 7.0e8 + 50.0;
+            double m_ck1[3][3], m_ck2[3][3], m_ck_clone[3][3];
+            spice_pxform(sctx, "J2000", "SYNTH_CK3_FRM", ck_et, m_ck1);
+            CHECK(!spice_failed(sctx));
+            SpiceContext *sclone = spice_ctx_clone(sctx);
+            CHECK(sclone != NULL);
+            spice_pxform(sclone, "J2000", "SYNTH_CK3_FRM", ck_et, m_ck_clone);
+            CHECK(!spice_failed(sclone) && memcmp(m_ck1, m_ck_clone, sizeof(m_ck1)) == 0);
+
+            /* Mutating SCLK coefficients updates sctx without affecting sclone */
+            double new_coeffs[6] = { 0.0, 7.0e8 - 10.0, 1.0, 1000000.0, 7.00001e8 - 10.0, 1.0001 };
+            spice_pdpool(sctx, "SCLK01_COEFFICIENTS_998", 6, new_coeffs);
+            CHECK(!spice_failed(sctx));
+            spice_pxform(sctx, "J2000", "SYNTH_CK3_FRM", ck_et, m_ck2);
+            CHECK(!spice_failed(sctx) && memcmp(m_ck1, m_ck2, sizeof(m_ck1)) != 0);
+            spice_pxform(sclone, "J2000", "SYNTH_CK3_FRM", ck_et, m_ck_clone);
+            CHECK(!spice_failed(sclone) && memcmp(m_ck1, m_ck_clone, sizeof(m_ck1)) == 0);
+
+            /* Deleting SCLK variable invalidates zzsclk cache */
+            spice_dvpool(sctx, "SCLK01_MODULI_998");
+            CHECK(!spice_failed(sctx));
+            spice_pxform(sctx, "J2000", "SYNTH_CK3_FRM", ck_et, m_ck2);
+            CHECK(spice_failed(sctx));
+            spice_reset(sctx);
+
+            /* Remapping CK_-998000_SCLK invalidates ckmeta cache */
+            SpiceInt alt_sclk = -999;
+            spice_pipool(sctx, "CK_-998000_SCLK", 1, &alt_sclk);
+            CHECK(!spice_failed(sctx));
+            SpiceInt got_sclk = 0;
+            spice_ckmeta(sctx, -998000, "SCLK", &got_sclk);
+            CHECK(!spice_failed(sctx) && got_sclk == -999);
+
+            spice_ctx_free(sclone);
+            spice_ctx_free(sctx);
+            (void)unlink(sclk2);
+            (void)unlink(fk_ck);
+            (void)unlink(ck_path);
+        }
+
+        /* Direct-mmap DAF reader regressions: SPK Type 9 (odd window),
+         * SPK Type 13 (even window), and binary PCK Type 2 across >200
+         * records / directory boundaries. */
+        {
+            char spk9_13[512], bpc_p[512];
+            snprintf(spk9_13, sizeof(spk9_13), "%s/spice_ctx_spk913_%d.bsp", tmp, pid);
+            snprintf(bpc_p,   sizeof(bpc_p),   "%s/spice_ctx_pck02_%d.bpc",  tmp, pid);
+
+            enum { NPTS = 250 };
+            SpiceDouble ep[NPTS], st[NPTS][6];
+            for (int i = 0; i < NPTS; i++) {
+                double t = 7.0e8 + (double)i * 60.0;
+                ep[i] = t;
+                double dt = t - 7.0e8;
+                /* Exact quadratic polynomial so degree >= 3 recovers analytically. */
+                st[i][0] = 1.0e5 + 10.0 * dt + 1.0e-4 * dt * dt;
+                st[i][1] = 2.0e5 - 5.0 * dt;
+                st[i][2] = 3.0e5 + 2.0 * dt;
+                st[i][3] = 10.0 + 2.0e-4 * dt;
+                st[i][4] = -5.0;
+                st[i][5] = 2.0;
+            }
+
+            SpiceContext *wctx = spice_ctx_new();
+            CHECK(wctx != NULL);
+            SpiceInt sh = 0;
+            spice_spkopn(wctx, spk9_13, "SYNTH_9_13", 0, &sh);
+            CHECK(!spice_failed(wctx));
+            /* Type 9 with degree=4 (odd wndsiz=5) for body -9909 */
+            spice_spkw09(wctx, sh, -9909, 10, "J2000", ep[0], ep[NPTS - 1],
+                         "SEG_T09", 4, NPTS, st, ep);
+            CHECK(!spice_failed(wctx));
+            /* Type 13 with degree=5 (even wndsiz=6) for body -9913 */
+            spice_spkw13(wctx, sh, -9913, 10, "J2000", ep[0], ep[NPTS - 1],
+                         "SEG_T13", 5, NPTS, st, ep);
+            CHECK(!spice_failed(wctx));
+            spice_spkcls(wctx, sh);
+            CHECK(!spice_failed(wctx));
+
+            /* Binary PCK Type 2 for body 3000 with 4 Chebyshev records */
+            SpiceInt ph = 0;
+            spice_pckopn(wctx, bpc_p, "SYNTH_PCK2", 0, &ph);
+            CHECK(!spice_failed(wctx));
+            SpiceDouble cdata[4][3][2];
+            for (int r = 0; r < 4; r++) {
+                cdata[r][0][0] = 0.1 * (double)(r + 1); cdata[r][0][1] = 0.01;
+                cdata[r][1][0] = 0.2 * (double)(r + 1); cdata[r][1][1] = 0.02;
+                cdata[r][2][0] = 0.3 * (double)(r + 1); cdata[r][2][1] = 0.03;
+            }
+            spice_pckw02(wctx, ph, 3000, "J2000", 7.0e8, 7.0e8 + 4.0 * 3600.0,
+                         "SEG_P02", 3600.0, 4, 1, &cdata[0][0][0], 7.0e8);
+            CHECK(!spice_failed(wctx));
+            spice_pckcls(wctx, ph);
+            CHECK(!spice_failed(wctx));
+            spice_ctx_free(wctx);
+
+            SpiceContext *rctx = spice_ctx_new();
+            CHECK(rctx != NULL);
+            spice_furnsh(rctx, spk9_13);
+            spice_furnsh(rctx, bpc_p);
+            CHECK(!spice_failed(rctx));
+
+            double t_probes[] = {
+                ep[0], ep[1] + 30.0, ep[99], ep[99] + 30.0, ep[100],
+                ep[129], ep[129] + 30.0, ep[199], ep[199] + 30.0, ep[NPTS - 1]
+            };
+            for (size_t pi = 0; pi < sizeof(t_probes) / sizeof(t_probes[0]); pi++) {
+                double t = t_probes[pi], dt = t - 7.0e8;
+                double expect_x = 1.0e5 + 10.0 * dt + 1.0e-4 * dt * dt;
+                double s9[6], s13[6], lt9 = 0, lt13 = 0;
+                spice_spkez(rctx, -9909, t, "J2000", "NONE", 10, s9, &lt9);
+                spice_spkez(rctx, -9913, t, "J2000", "NONE", 10, s13, &lt13);
+                CHECK(!spice_failed(rctx));
+                CHECK(fabs(s9[0]  - expect_x) < 1e-6);
+                CHECK(fabs(s13[0] - expect_x) < 1e-6);
+            }
+            /* Binary PCK Type 2 via tisbod across multiple Chebyshev records */
+            {
+                double ts1[6][6], ts2[6][6];
+                spice_tisbod(rctx, "J2000", 3000, 7.0e8 + 500.0, ts1);
+                spice_tisbod(rctx, "J2000", 3000, 7.0e8 + 9000.0, ts2);
+                CHECK(!spice_failed(rctx));
+                CHECK(memcmp(ts1, ts2, sizeof(ts1)) != 0);
+            }
+
+            spice_ctx_free(rctx);
+            (void)unlink(spk9_13);
+            (void)unlink(bpc_p);
+        }
     }
 
     /* 9. spice_unload / spice_kclear */
@@ -1524,10 +1822,11 @@ int main(void) {
     /* Warm template caches & lazy state slots before parallel cloning (matches GeometryService) */
     {
         double wm[3][3], wp[3], wlt = 0.0;
-        char wutc[32];
+        char wutc[32], wsclk[32];
         spice_pxform(tmpl, "J2000", "SYNTH_DYN", ets[0], wm);
         spice_spkezp(tmpl, 399, ets[0], "SYNTH_DYN", "LT+S", 10, wp, &wlt);
         spice_et2utc(tmpl, ets[0], "ISOC", 3, sizeof(wutc), wutc);
+        spice_sce2s(tmpl, -999, ets[0], sizeof(wsclk), wsclk);
         CHECK(!spice_failed(tmpl));
     }
 
