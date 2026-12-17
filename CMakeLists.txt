@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 if(CMAKE_HOST_APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
 endif()
-project(spice_ctx VERSION 0.1.0 LANGUAGES C)
+project(spice_ctx VERSION 0.2.0 LANGUAGES C)
 
 option(SPICE_CTX_TSAN "Build with ThreadSanitizer (-fsanitize=thread)" OFF)
 option(SPICE_CTX_ASAN "Build with AddressSanitizer (-fsanitize=address)" OFF)
