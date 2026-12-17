@@ -31,21 +31,6 @@ static inline char   *dup_cstr(const char *s)                    { return strdup
  * Helpers
  * ------------------------------------------------------------------------- */
 
-/* Strip trailing Fortran space/NUL padding only (preserves significant leading spaces). */
-static void trim_ftn_filename(const char *src, ftnlen len, char *dst, size_t cap) {
-    if (!src || len <= 0 || cap == 0) {
-        if (cap > 0) dst[0] = '\0';
-        return;
-    }
-    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\0')) {
-        len--;
-    }
-    size_t n = (size_t)len;
-    if (n >= cap) n = cap - 1;
-    memcpy(dst, src, n);
-    dst[n] = '\0';
-}
-
 static void put_ftn_str(char *dst, ftnlen len, const char *src) {
     if (!dst || len <= 0) return;
     size_t n = src ? strlen(src) : 0;
@@ -96,6 +81,11 @@ static SpiceMmapEntry *find_pinned_mmap(F2cRuntime *rt, const char *path) {
         }
     }
     return NULL;
+}
+
+static inline void daf_cache_invalidate(F2cRuntime *rt, const F2cHandlePin *p) {
+    uint32_t slot = ((uint32_t)p->handle) & F2C_DAF_CACHE_MASK;
+    if (rt->daf_cache[slot] == p) rt->daf_cache[slot] = NULL;
 }
 
 static int is_native_ieee_daf(const SpiceMmapEntry *entry) {
@@ -150,7 +140,7 @@ int f2c_rt_pin_handle(F2cRuntime *rt, int handle, const char *path, int is_writa
                     p->entry = NULL;
                 }
                 p->is_native_ro_daf = 0;
-                if (rt->last_daf_pin == p) rt->last_daf_pin = NULL;
+                daf_cache_invalidate(rt, p);
             } else if (!p->entry && found_mmap) {
                 p->entry = spice_mmap_retain(found_mmap);
                 p->is_native_ro_daf = is_native_ieee_daf(p->entry);
@@ -183,14 +173,12 @@ int f2c_rt_pin_handle(F2cRuntime *rt, int handle, const char *path, int is_writa
 
 void f2c_rt_unpin_handle(F2cRuntime *rt, int handle) {
     if (!rt || handle == 0) return;
-    if (rt->last_daf_pin && rt->last_daf_pin->handle == handle) {
-        rt->last_daf_pin = NULL;
-    }
     F2cHandlePin **pp = &rt->handle_pins;
     while (*pp) {
         if ((*pp)->handle == handle) {
             F2cHandlePin *dead = *pp;
             *pp = dead->next;
+            daf_cache_invalidate(rt, dead);
             if (dead->entry) spice_mmap_release(dead->entry);
             free(dead->path);
             free(dead);
@@ -202,14 +190,15 @@ void f2c_rt_unpin_handle(F2cRuntime *rt, int handle) {
 
 const SpiceMmapEntry *f2c_rt_lookup_ro_daf(F2cRuntime *rt, int handle) {
     if (!rt || handle == 0) return NULL;
-    F2cHandlePin *mru = rt->last_daf_pin;
-    if (mru && mru->handle == handle) {
-        return mru->is_native_ro_daf ? mru->entry : NULL;
+    uint32_t slot = ((uint32_t)handle) & F2C_DAF_CACHE_MASK;
+    F2cHandlePin *cached = rt->daf_cache[slot];
+    if (cached && cached->handle == handle) {
+        return cached->is_native_ro_daf ? cached->entry : NULL;
     }
     for (F2cHandlePin *p = rt->handle_pins; p != NULL; p = p->next) {
         if (p->handle == handle) {
             if (p->is_native_ro_daf && p->entry) {
-                rt->last_daf_pin = p;
+                rt->daf_cache[slot] = p;
                 return p->entry;
             }
             return NULL;
@@ -219,7 +208,7 @@ const SpiceMmapEntry *f2c_rt_lookup_ro_daf(F2cRuntime *rt, int handle) {
 }
 
 static void f2c_rt_clear_handle_pins(F2cRuntime *rt) {
-    rt->last_daf_pin = NULL;
+    memset(rt->daf_cache, 0, sizeof(rt->daf_cache));
     F2cHandlePin *p = rt->handle_pins;
     while (p) {
         F2cHandlePin *next = p->next;
@@ -276,7 +265,6 @@ void f2c_rt_init(F2cRuntime *rt) {
 }
 
 int f2c_rt_clone(F2cRuntime *dst, const F2cRuntime *src) {
-    int fail_rc = -1;
     f2c_rt_init(dst);
 
     /* Reject cloning contexts with open writable/scratch units OR any logically
@@ -336,16 +324,15 @@ int f2c_rt_clone(F2cRuntime *dst, const F2cRuntime *src) {
         if (su->mmap_entry) {
             du->mmap_entry = spice_mmap_retain(su->mmap_entry);
         } else if (su->fp) {
-            if (!su->filename || !su->has_fid) { fail_rc = -2; goto fail; }
+            if (!su->filename || !su->has_fid) goto fail;
 #ifndef _WIN32
             int fd = open(su->filename, O_RDONLY | O_NONBLOCK);
-            if (fd < 0) { fail_rc = -2; goto fail; }
+            if (fd < 0) goto fail;
             struct stat st;
             if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
                 (uint64_t)st.st_dev != su->orig_dev ||
                 (uint64_t)st.st_ino != su->orig_ino) {
                 close(fd);
-                fail_rc = -2;
                 goto fail;
             }
             int fl = fcntl(fd, F_GETFL, 0);
@@ -355,22 +342,19 @@ int f2c_rt_clone(F2cRuntime *dst, const F2cRuntime *src) {
             du->fp = fdopen(fd, "rb");
             if (!du->fp) {
                 close(fd);
-                fail_rc = -2;
                 goto fail;
             }
 #else
             du->fp = fopen(su->filename, "rb");
-            if (!du->fp) { fail_rc = -2; goto fail; }
+            if (!du->fp) goto fail;
             uint64_t dev = 0, ino = 0;
             if (!get_fp_file_id(du->fp, &dev, &ino) ||
                 dev != su->orig_dev || ino != su->orig_ino) {
-                fail_rc = -2;
                 goto fail;
             }
 #endif
             int64_t pos = ftell64(su->fp);
             if (pos < 0 || fseek64(du->fp, pos, SEEK_SET) != 0) {
-                fail_rc = -2;
                 goto fail;
             }
         }
@@ -379,7 +363,7 @@ int f2c_rt_clone(F2cRuntime *dst, const F2cRuntime *src) {
 
 fail:
     f2c_rt_destroy(dst);
-    return fail_rc;
+    return -1;
 }
 
 void f2c_rt_destroy(F2cRuntime *rt) {
@@ -427,24 +411,46 @@ integer s_cmp(char *a0, char *b0, ftnlen la, ftnlen lb) {
 int s_cat(char *lp, char **rpp, integer *rnp, integer *np, ftnlen ll) {
     if (ll <= 0) return 0;
     integer n = *np;
+    int overlaps = 0;
+    if ((size_t)ll > 4096) {
+        const uintptr_t l_lo = (uintptr_t)lp;
+        const uintptr_t l_hi = l_lo + (size_t)ll;
+        for (integer i = 0; i < n; i++) {
+            if (rnp[i] > 0) {
+                uintptr_t r_lo = (uintptr_t)rpp[i];
+                uintptr_t r_hi = r_lo + (size_t)rnp[i];
+                if (r_lo < l_hi && l_lo < r_hi) { overlaps = 1; break; }
+            }
+        }
+    }
+
     char stack_buf[4096];
-    char *tmp = (size_t)ll <= sizeof(stack_buf) ? stack_buf : (char *)malloc((size_t)ll);
-    if (!tmp) abort();
+    char *dst = lp;
+    char *heap_tmp = NULL;
+    if ((size_t)ll <= sizeof(stack_buf)) {
+        dst = stack_buf;
+    } else if (overlaps) {
+        heap_tmp = (char *)malloc((size_t)ll);
+        if (!heap_tmp) return -1;
+        dst = heap_tmp;
+    }
 
     ftnlen pos = 0;
     for (integer i = 0; i < n && pos < ll; i++) {
         ftnlen rlen = rnp[i];
         ftnlen take = rlen < (ll - pos) ? rlen : (ll - pos);
         if (take > 0) {
-            memcpy(tmp + pos, rpp[i], (size_t)take);
+            memcpy(dst + pos, rpp[i], (size_t)take);
             pos += take;
         }
     }
     if (pos < ll) {
-        memset(tmp + pos, ' ', (size_t)(ll - pos));
+        memset(dst + pos, ' ', (size_t)(ll - pos));
     }
-    memcpy(lp, tmp, (size_t)ll);
-    if (tmp != stack_buf) free(tmp);
+    if (dst != lp) {
+        memcpy(lp, dst, (size_t)ll);
+        free(heap_tmp);
+    }
     return 0;
 }
 
@@ -571,7 +577,7 @@ integer f_open(SpiceContext *ctx, olist *a) {
     char path[4096];
     path[0] = '\0';
     if (a->ofnm && a->ofnmlen > 0) {
-        trim_ftn_filename(a->ofnm, a->ofnmlen, path, sizeof(path));
+        sctx_rtrim_ftn_to_c(a->ofnm, a->ofnmlen, path, sizeof(path));
     }
 
     int is_direct = a->oacc && ci_starts_with(a->oacc, 'd');
@@ -677,7 +683,13 @@ integer f_open(SpiceContext *ctx, olist *a) {
         if (!u->fp) return errno ? errno : 104;
         u->has_fid = get_fp_file_id(u->fp, &u->orig_dev, &u->orig_ino);
     } else {
-        u->fp = fopen(path, is_formatted ? "w+" : "w+b");
+        /* STATUS='UNKNOWN' / omitted: open existing without truncating (matching libf2c),
+         * falling back to creating a new file. */
+        u->fp = fopen(path, is_formatted ? "r+" : "r+b");
+        if (!u->fp) {
+            errno = 0;
+            u->fp = fopen(path, is_formatted ? "w+" : "w+b");
+        }
         if (!u->fp) return errno ? errno : 104;
         u->is_writable = 1;
     }
@@ -702,20 +714,51 @@ integer f_clos(SpiceContext *ctx, cllist *a) {
 
     if (do_delete && u->in_use && u->filename && !u->is_scratch) {
 #ifdef _WIN32
-        /* Handle-based deletion cannot remove a replacement file created at the same path. */
+        /* CRT fopen/_open handles lack DELETE access for SetFileInformationByHandle.
+         * Record the file identity, close the unit (releasing both FILE* and mmap view),
+         * verify the path still refers to the same file, then DeleteFileA. */
+        uint64_t orig_dev = 0, orig_ino = 0;
+        int has_id = 0;
         if (u->fp) {
-            HANDLE fh = (HANDLE)_get_osfhandle(_fileno(u->fp));
+            has_id = get_fp_file_id(u->fp, &orig_dev, &orig_ino);
+        } else if (u->mmap_entry && u->mmap_entry->fid.ino != 0) {
+            orig_dev = u->mmap_entry->fid.dev;
+            orig_ino = u->mmap_entry->fid.ino;
+            has_id = 1;
+        }
+        char *del_path = dup_cstr(u->filename);
+        int close_rc = close_unit(u);
+        if (!del_path) return close_rc != 0 ? close_rc : ENOMEM;
+
+        int can_delete = !has_id;
+        if (has_id) {
+            HANDLE fh = CreateFileA(del_path, 0,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
             if (fh != INVALID_HANDLE_VALUE) {
-                FILE_DISPOSITION_INFO fdi;
-                fdi.DeleteFile = TRUE;
-                if (!SetFileInformationByHandle(fh, FileDispositionInfo, &fdi, sizeof(fdi))) {
-                    rc = 114;
+                BY_HANDLE_FILE_INFORMATION info;
+                if (GetFileInformationByHandle(fh, &info)) {
+                    uint64_t cur_dev = (uint64_t)info.dwVolumeSerialNumber;
+                    uint64_t cur_ino = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+                    if (cur_dev == orig_dev && cur_ino == orig_ino) {
+                        can_delete = 1;
+                    }
                 }
+                CloseHandle(fh);
             }
         }
+        if (can_delete && !DeleteFileA(del_path)) {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                rc = 114;
+            }
+        }
+        free(del_path);
+        return close_rc != 0 ? close_rc : rc;
 #else
         /* Verify path still refers to the same inode while the descriptor is still open
-         * so an atomic hot-replace cannot be deleted by error cleanup. */
+         * so an atomic hot-replace cannot be deleted by error cleanup. Use stat() so a
+         * symlink path matches the target inode opened via open()/fstat(). */
         uint64_t orig_dev = 0, orig_ino = 0;
         int has_id = 0;
         if (u->fp) {
@@ -727,7 +770,7 @@ integer f_clos(SpiceContext *ctx, cllist *a) {
         }
         if (has_id) {
             struct stat st;
-            if (lstat(u->filename, &st) == 0 &&
+            if (stat(u->filename, &st) == 0 &&
                 (uint64_t)st.st_dev == orig_dev &&
                 (uint64_t)st.st_ino == orig_ino) {
                 if (unlink(u->filename) != 0) {
@@ -742,17 +785,6 @@ integer f_clos(SpiceContext *ctx, cllist *a) {
     return close_rc != 0 ? close_rc : rc;
 }
 
-#ifndef _WIN32
-static int same_posix_file(const char *a, const char *b) {
-    if (strcmp(a, b) == 0) return 1;
-    struct stat sa, sb;
-    if (stat(a, &sa) == 0 && stat(b, &sb) == 0) {
-        return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
-    }
-    return 0;
-}
-#endif
-
 integer f_inqu(SpiceContext *ctx, inlist *a) {
     F2cRuntime *rt = &ctx->f2c;
     F2cUnit *u = NULL;
@@ -761,15 +793,25 @@ integer f_inqu(SpiceContext *ctx, inlist *a) {
     path[0] = '\0';
 
     if (a->infile && a->infilen > 0) {
-        trim_ftn_filename(a->infile, a->infilen, path, sizeof(path));
+        sctx_rtrim_ftn_to_c(a->infile, a->infilen, path, sizeof(path));
+#ifndef _WIN32
+        struct stat path_st;
+        int have_path_st = (stat(path, &path_st) == 0);
+#endif
         for (int i = 0; i < F2C_MAX_UNITS; i++) {
             if (!rt->units[i].in_use || !rt->units[i].filename) continue;
-#ifdef _WIN32
-            if (strcmp(rt->units[i].filename, path) == 0) {
-#else
-            if (strcmp(rt->units[i].filename, path) == 0 ||
-                same_posix_file(rt->units[i].filename, path)) {
+            int matched = (strcmp(rt->units[i].filename, path) == 0);
+#ifndef _WIN32
+            if (!matched && have_path_st) {
+                struct stat unit_st;
+                if (stat(rt->units[i].filename, &unit_st) == 0 &&
+                    unit_st.st_dev == path_st.st_dev &&
+                    unit_st.st_ino == path_st.st_ino) {
+                    matched = 1;
+                }
+            }
 #endif
+            if (matched) {
                 u = &rt->units[i];
                 unit_num = i;
                 break;
@@ -852,6 +894,8 @@ static int upgrade_mmap_unit_for_write(F2cRuntime *rt, F2cUnit *u) {
                     spice_mmap_release(p->entry);
                     p->entry = NULL;
                 }
+                p->is_native_ro_daf = 0;
+                daf_cache_invalidate(rt, p);
             }
         }
     }
@@ -888,6 +932,10 @@ integer s_wdue(SpiceContext *ctx, cilist *a) {
     if (a->ciunit < 0 || a->ciunit >= F2C_MAX_UNITS || !rt->units[a->ciunit].in_use) {
         rt->cur_status = 101;
         return 101;
+    }
+    if (a->cirec <= 0) {
+        rt->cur_status = 106;
+        return 106;
     }
     F2cUnit *u = &rt->units[a->ciunit];
     if (u->mmap_entry) {
@@ -1305,10 +1353,20 @@ int date_and_time__(SpiceContext *ctx, char *date, char *time_out, char *zone,
     (void)ctx;
     time_t now = time(NULL);
     struct tm tm_buf;
+    int offset_min = 0;
 #ifdef _WIN32
     localtime_s(&tm_buf, &now);
+    TIME_ZONE_INFORMATION tzi;
+    DWORD tzid = GetTimeZoneInformation(&tzi);
+    if (tzid != TIME_ZONE_ID_INVALID) {
+        long bias = tzi.Bias;
+        if (tzid == TIME_ZONE_ID_DAYLIGHT) bias += tzi.DaylightBias;
+        else if (tzid == TIME_ZONE_ID_STANDARD) bias += tzi.StandardBias;
+        offset_min = -(int)bias;
+    }
 #else
     localtime_r(&now, &tm_buf);
+    offset_min = (int)(tm_buf.tm_gmtoff / 60);
 #endif
     char buf[32];
     if (date && date_len > 0) {
@@ -1320,13 +1378,15 @@ int date_and_time__(SpiceContext *ctx, char *date, char *time_out, char *zone,
         put_ftn_str(time_out, time_len, buf);
     }
     if (zone && zone_len > 0) {
-        put_ftn_str(zone, zone_len, "+0000");
+        int am = offset_min < 0 ? -offset_min : offset_min;
+        snprintf(buf, sizeof(buf), "%c%02d%02d", offset_min >= 0 ? '+' : '-', am / 60, am % 60);
+        put_ftn_str(zone, zone_len, buf);
     }
     if (values) {
         values[0] = tm_buf.tm_year + 1900;
         values[1] = tm_buf.tm_mon + 1;
         values[2] = tm_buf.tm_mday;
-        values[3] = 0;
+        values[3] = (integer)offset_min;
         values[4] = tm_buf.tm_hour;
         values[5] = tm_buf.tm_min;
         values[6] = tm_buf.tm_sec;

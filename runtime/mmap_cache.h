@@ -13,9 +13,13 @@ typedef struct {
 } SpiceFileId;
 
 /* Immutable, refcounted read-only mmap view of a binary kernel file.
- * Keyed on (dev, ino, size, mtime) so atomic kernel replacements at the same
- * path map the new file while existing contexts safely finish on the old map.
- * Once acquired, `data` and `size` are read-only and accessed lock-free.
+ * Keyed on (dev, ino, size, mtime) so atomic kernel replacements (rename) at the
+ * same path map the new file while existing contexts safely finish on the old
+ * map. Once acquired, `data` and `size` are read-only and accessed lock-free.
+ *
+ * Contract: callers/operators must replace loaded binary kernels atomically
+ * (write temp file + rename), never truncate or overwrite them in place, as
+ * in-place truncation of a mapped inode can trigger SIGBUS.
  */
 typedef struct SpiceMmapEntry {
     char *path;

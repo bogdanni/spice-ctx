@@ -1201,6 +1201,27 @@ static void run_regressions(const char *tmp, int pid, const char *lsk, const cha
         CHECK(!spice_failed(ctx));
         spice_frinfo(ctx, 1990001, &fcent, &fclss, &fclssid, &ffound);
         CHECK(!spice_failed(ctx) && ffound && fcent == 399 && fclss == 4);
+
+        /* Multi-handle RO-DAF cache lookup and unpin regression */
+        {
+            char spk2[512];
+            snprintf(spk2, sizeof(spk2), "%s/spice_ctx_daf2_%d.bsp", tmp, pid);
+            create_synth_spk(spk2, 0.5);
+            SpiceInt h1 = 0, h2 = 0;
+            spice_dafopr(ctx, spk, &h1);
+            spice_dafopr(ctx, spk2, &h2);
+            CHECK(!spice_failed(ctx) && h1 != 0 && h2 != 0 && h1 != h2);
+            SpiceDouble d1[4], d2[4], d1b[4];
+            spice_dafgda(ctx, h1, 129, 132, d1);
+            spice_dafgda(ctx, h2, 129, 132, d2);
+            spice_dafgda(ctx, h1, 129, 132, d1b);
+            CHECK(!spice_failed(ctx));
+            CHECK(memcmp(d1, d1b, sizeof(d1)) == 0);
+            spice_dafcls(ctx, h2);
+            spice_dafcls(ctx, h1);
+            CHECK(!spice_failed(ctx));
+            (void)unlink(spk2);
+        }
     }
 
     /* 9. spice_unload / spice_kclear */

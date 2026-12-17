@@ -73,16 +73,22 @@ static inline void sig_gen_bump(void) {
 
 static int g_sigint_refcount = 0;
 #ifdef _WIN32
-static void (*g_saved_sigint_handler)(int) = SIG_DFL;
+static BOOL WINAPI sctx_gf_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT) {
+        sig_gen_bump();
+        return TRUE;
+    }
+    return FALSE;
+}
 #else
 static struct sigaction g_saved_sigaction;
-#endif
 
 static void sctx_gf_sigint_handler(int sigcode) {
     if (sigcode == SIGINT) {
         sig_gen_bump();
     }
 }
+#endif
 
 uint64_t sctx_gf_sigint_gen(void) {
     return sig_gen_load();
@@ -92,18 +98,16 @@ int sctx_gf_sigint_acquire(void) {
     LOCK_SIGINT();
     if (g_sigint_refcount == 0) {
 #ifdef _WIN32
-        void (*prev)(int) = signal(SIGINT, sctx_gf_sigint_handler);
-        if (prev == SIG_ERR) {
+        if (!SetConsoleCtrlHandler(sctx_gf_ctrl_handler, TRUE)) {
             UNLOCK_SIGINT();
             return -1;
         }
-        g_saved_sigint_handler = prev;
 #else
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = sctx_gf_sigint_handler;
         sigemptyset(&sa.sa_mask);
-        sa.sa_flags = 0;
+        sa.sa_flags = SA_RESTART;
         if (sigaction(SIGINT, &sa, &g_saved_sigaction) != 0) {
             UNLOCK_SIGINT();
             return -1;
@@ -125,10 +129,9 @@ int sctx_gf_sigint_release(void) {
     int rc = 0;
     if (g_sigint_refcount == 0) {
 #ifdef _WIN32
-        if (signal(SIGINT, g_saved_sigint_handler) == SIG_ERR) {
+        if (!SetConsoleCtrlHandler(sctx_gf_ctrl_handler, FALSE)) {
             rc = -1;
         }
-        g_saved_sigint_handler = SIG_DFL;
 #else
         if (sigaction(SIGINT, &g_saved_sigaction, NULL) != 0) {
             rc = -1;

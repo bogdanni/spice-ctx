@@ -48,7 +48,6 @@ struct SpiceTimeCache {
 static inline SpiceTimeCache *ensure_time_cache(SpiceContext *ctx) {
     if (!ctx->time_cache) {
         ctx->time_cache = (SpiceTimeCache *)calloc(1, sizeof(SpiceTimeCache));
-        if (!ctx->time_cache) abort();
     }
     return ctx->time_cache;
 }
@@ -65,22 +64,10 @@ void spice_time_cache_destroy(SpiceTimeCache *cache) {
     free(cache);
 }
 
-static inline void read_pool_ctr(const SpiceContext *ctx, int *init, integer ctr[2]) {
-    if (ctx->s_pool_0_ && !ctx->s_pool_0_->first) {
-        *init = 1;
-        ctr[0] = ctx->s_pool_0_->subctr[0];
-        ctr[1] = ctx->s_pool_0_->subctr[1];
-    } else {
-        *init = 0;
-        ctr[0] = 0;
-        ctr[1] = 0;
-    }
-}
-
 static inline void sync_pool_generation(SpiceContext *ctx, SpiceTimeCache *c) {
     int p_init;
     integer p_ctr[2];
-    read_pool_ctr(ctx, &p_init, p_ctr);
+    sctx_read_pool_state(ctx, &p_init, p_ctr);
     if (p_init != c->pool_init ||
         p_ctr[0] != c->pool_ctr[0] || p_ctr[1] != c->pool_ctr[1]) {
         c->pool_init = p_init;
@@ -90,14 +77,6 @@ static inline void sync_pool_generation(SpiceContext *ctx, SpiceTimeCache *c) {
         c->leap_valid = 0;
         c->ttrans_valid = 0;
     }
-}
-
-static void signal_time_error(SpiceContext *ctx, const char *caller,
-                              const char *short_msg, const char *long_msg) {
-    sctx_chkin_(ctx, (char *)caller, (ftnlen)strlen(caller));
-    sctx_setmsg_(ctx, (char *)long_msg, (ftnlen)strlen(long_msg));
-    sctx_sigerr_(ctx, (char *)short_msg, (ftnlen)strlen(short_msg));
-    sctx_chkout_(ctx, (char *)caller, (ftnlen)strlen(caller));
 }
 
 int spice_time_cache_is_format_isoc(const char *fmt, ftnlen len) {
@@ -117,6 +96,7 @@ int spice_time_cache_is_format_isoc(const char *fmt, ftnlen len) {
 
 /* Load DELTET/DELTA_T_A, K, EB, M into cache if not already valid for current POOL. */
 static int load_uniform_constants(SpiceContext *ctx, SpiceTimeCache *c) {
+    if (!c) return 0;
     sync_pool_generation(ctx, c);
     if (c->uniform_valid) return 1;
     if (!c->pool_init) return 0;
@@ -134,7 +114,7 @@ static int load_uniform_constants(SpiceContext *ctx, SpiceTimeCache *c) {
         return 0;
     }
     if (!isfinite(dta) || !isfinite(k) || !isfinite(eb) || !isfinite(m[0]) || !isfinite(m[1])) {
-        signal_time_error(ctx, "TIME_CACHE", "SPICE(INVALIDVALUE)",
+        sctx_signal_error(ctx, "TIME_CACHE", "SPICE(INVALIDVALUE)",
                           "Non-finite DELTET time constant in kernel pool.");
         return 0;
     }
@@ -157,7 +137,7 @@ static int load_leap_table(SpiceContext *ctx, SpiceTimeCache *c) {
     integer nval = 0;
     char dtype[4] = " ";
     sctx_dtpool_(ctx, "DELTET/DELTA_AT", &f5, &nval, dtype, 15, 1);
-    if (sctx_failed_(ctx) || !f5 || nval <= 0 || nval > 2 * DELTET_NMAX) {
+    if (sctx_failed_(ctx) || !f5 || dtype[0] != 'N' || nval <= 0 || nval > 2 * DELTET_NMAX) {
         return 0;
     }
 
@@ -174,7 +154,7 @@ static int load_leap_table(SpiceContext *ctx, SpiceTimeCache *c) {
         double ls = dleap[2 * i];
         double utc = dleap[2 * i + 1];
         if (!isfinite(ls) || !isfinite(utc)) {
-            signal_time_error(ctx, "TIME_CACHE", "SPICE(INVALIDVALUE)",
+            sctx_signal_error(ctx, "TIME_CACHE", "SPICE(INVALIDVALUE)",
                               "Non-finite DELTET/DELTA_AT value in kernel pool.");
             return 0;
         }
@@ -234,19 +214,12 @@ static int load_leap_table(SpiceContext *ctx, SpiceTimeCache *c) {
 /* Cached sctx_deltet_                                                       */
 /* ------------------------------------------------------------------------- */
 
-static void time_signal_error(SpiceContext *ctx, const char *caller, const char *code, const char *msg) {
-    sctx_chkin_(ctx, (char *)caller, (ftnlen)strlen(caller));
-    sctx_setmsg_(ctx, (char *)msg, (ftnlen)strlen(msg));
-    sctx_sigerr_(ctx, (char *)code, (ftnlen)strlen(code));
-    sctx_chkout_(ctx, (char *)caller, (ftnlen)strlen(caller));
-}
-
 int sctx_deltet_(SpiceContext *ctx, doublereal *epoch, char *eptype,
                  doublereal *delta, ftnlen eptype_len) {
     if (sctx_return_(ctx)) return 0;
 
     if (!isfinite(*epoch)) {
-        time_signal_error(ctx, "DELTET", "SPICE(INVALIDVALUE)", "Non-finite epoch passed to DELTET.");
+        sctx_signal_error(ctx, "DELTET", "SPICE(INVALIDVALUE)", "Non-finite epoch passed to DELTET.");
         return 0;
     }
 
@@ -303,7 +276,7 @@ int sctx_deltet_(SpiceContext *ctx, doublereal *epoch, char *eptype,
     }
 
     if (!isfinite(*delta)) {
-        time_signal_error(ctx, "DELTET", "SPICE(VALUEOUTOFRANGE)",
+        sctx_signal_error(ctx, "DELTET", "SPICE(VALUEOUTOFRANGE)",
                           "Computed DELTET offset is non-finite.");
         *delta = 0.0;
     }
@@ -422,7 +395,7 @@ doublereal sctx_unitim_(SpiceContext *ctx, doublereal *epoch, char *insys,
     }
 
     if (!isfinite(*epoch)) {
-        time_signal_error(ctx, "UNITIM", "SPICE(INVALIDVALUE)", "Non-finite epoch passed to UNITIM.");
+        sctx_signal_error(ctx, "UNITIM", "SPICE(INVALIDVALUE)", "Non-finite epoch passed to UNITIM.");
         return 0.0;
     }
 
@@ -434,7 +407,7 @@ doublereal sctx_unitim_(SpiceContext *ctx, doublereal *epoch, char *insys,
 
     double res = unitim_convert_one(c, in_ts, out_ts, *epoch);
     if (!isfinite(res)) {
-        time_signal_error(ctx, "UNITIM", "SPICE(VALUEOUTOFRANGE)", "Converted epoch overflowed in UNITIM.");
+        sctx_signal_error(ctx, "UNITIM", "SPICE(VALUEOUTOFRANGE)", "Converted epoch overflowed in UNITIM.");
         return 0.0;
     }
     return res;
@@ -453,13 +426,13 @@ int spice_time_cache_unitim_batch(SpiceContext *ctx, const char *insys, const ch
 
     for (int i = 0; i < count; i++) {
         if (!isfinite(in_epochs[i])) {
-            signal_time_error(ctx, "spice_unitim_batch", "SPICE(INVALIDVALUE)",
+            sctx_signal_error(ctx, "spice_unitim_batch", "SPICE(INVALIDVALUE)",
                               "Epoch must be finite.");
             return -1;
         }
         double val = unitim_convert_one(c, in_ts, out_ts, in_epochs[i]);
         if (!isfinite(val)) {
-            signal_time_error(ctx, "spice_unitim_batch", "SPICE(NUMERICOVERFLOW)",
+            sctx_signal_error(ctx, "spice_unitim_batch", "SPICE(VALUEOUTOFRANGE)",
                               "Converted epoch overflowed to a non-finite value.");
             return -1;
         }
@@ -493,12 +466,7 @@ int spice_time_cache_et2utc_isoc(SpiceContext *ctx, double et, int prec,
     if (!load_leap_table(ctx, c) || !c->ttrans_valid || c->nleap <= 0) return 0;
 
     /* Step 1: exact UNITIM(ET, 'TDB', 'TAI') matching unitim.f lines 733-752 */
-    double tdt = et;
-    for (int i = 0; i < 3; i++) {
-        double ma = c->m[0] + c->m[1] * tdt;
-        tdt = et - c->k * sin(ma + c->eb * sin(ma));
-    }
-    double tai = tdt - c->dta;
+    double tai = unitim_convert_one(c, TS_TDB, TS_TAI, et);
 
     /* Step 2: exact WHLSEC + FRCSEC rounding matching et2utc.f lines 589-620 */
     double whlsec = floor(tai);
@@ -595,11 +563,11 @@ int sctx_et2utc_(SpiceContext *ctx, doublereal *et, char *format, integer *prec,
     if (sctx_return_(ctx)) return 0;
 
     if (!isfinite(*et)) {
-        time_signal_error(ctx, "ET2UTC", "SPICE(INVALIDVALUE)", "Non-finite epoch passed to ET2UTC.");
+        sctx_signal_error(ctx, "ET2UTC", "SPICE(INVALIDVALUE)", "Non-finite epoch passed to ET2UTC.");
         return 0;
     }
-    if (fabs(*et) > 1.0e14) {
-        time_signal_error(ctx, "ET2UTC", "SPICE(VALUEOUTOFRANGE)",
+    if (fabs(*et) > SPICE_ET2UTC_MAX_ABS_ET) {
+        sctx_signal_error(ctx, "ET2UTC", "SPICE(VALUEOUTOFRANGE)",
                           "Epoch passed to ET2UTC is out of supported calendar range.");
         return 0;
     }

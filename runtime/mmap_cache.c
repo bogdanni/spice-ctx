@@ -65,13 +65,21 @@ static inline void fill_file_id_stat(const struct stat *st, SpiceFileId *fid) {
 }
 #endif
 
+static void unmap_entry_backing(const SpiceMmapEntry *e) {
+#ifdef _WIN32
+    if (e->data) UnmapViewOfFile(e->data);
+    if (e->map_handle) CloseHandle(e->map_handle);
+    if (e->file_handle) CloseHandle(e->file_handle);
+#else
+    if (e->data) munmap((void *)e->data, e->size);
+#endif
+}
+
 SpiceMmapEntry *spice_mmap_acquire(const char *path) {
     if (!path || !*path) return NULL;
 
-    SpiceFileId fid;
-    memset(&fid, 0, sizeof(fid));
-    const unsigned char *mapped = NULL;
-    size_t size = 0;
+    SpiceMmapEntry backing;
+    memset(&backing, 0, sizeof(backing));
 
 #ifdef _WIN32
     HANDLE fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -83,17 +91,17 @@ SpiceMmapEntry *spice_mmap_acquire(const char *path) {
         CloseHandle(fh);
         return NULL;
     }
-    fid.dev = (uint64_t)info.dwVolumeSerialNumber;
-    fid.ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
-    fid.size = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
-    fid.mtime_sec = ((int64_t)info.ftLastWriteTime.dwHighDateTime << 32) |
-                    (int64_t)info.ftLastWriteTime.dwLowDateTime;
-    fid.mtime_nsec = 0;
-    size = (size_t)fid.size;
+    backing.fid.dev = (uint64_t)info.dwVolumeSerialNumber;
+    backing.fid.ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+    backing.fid.size = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
+    backing.fid.mtime_sec = ((int64_t)info.ftLastWriteTime.dwHighDateTime << 32) |
+                            (int64_t)info.ftLastWriteTime.dwLowDateTime;
+    backing.fid.mtime_nsec = 0;
+    backing.size = (size_t)backing.fid.size;
 
     LOCK_MMAP();
     for (SpiceMmapEntry *e = g_mmap_head; e != NULL; e = e->next) {
-        if (file_id_equal(&e->fid, &fid, e->path, path)) {
+        if (file_id_equal(&e->fid, &backing.fid, e->path, path)) {
             e->refcount++;
             UNLOCK_MMAP();
             CloseHandle(fh);
@@ -103,20 +111,22 @@ SpiceMmapEntry *spice_mmap_acquire(const char *path) {
     UNLOCK_MMAP();
 
     HANDLE mh = NULL;
-    if (size > 0) {
+    if (backing.size > 0) {
         mh = CreateFileMappingA(fh, NULL, PAGE_READONLY, 0, 0, NULL);
         if (!mh) { CloseHandle(fh); return NULL; }
-        mapped = (const unsigned char *)MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
-        if (!mapped) { CloseHandle(mh); CloseHandle(fh); return NULL; }
+        backing.data = (const unsigned char *)MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+        if (!backing.data) { CloseHandle(mh); CloseHandle(fh); return NULL; }
     }
+    backing.file_handle = fh;
+    backing.map_handle = mh;
 #else
     struct stat st;
-    if (stat(path, &st) != 0 || st.st_size < 0) return NULL;
-    fill_file_id_stat(&st, &fid);
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return NULL;
+    fill_file_id_stat(&st, &backing.fid);
 
     LOCK_MMAP();
     for (SpiceMmapEntry *e = g_mmap_head; e != NULL; e = e->next) {
-        if (file_id_equal(&e->fid, &fid, e->path, path)) {
+        if (file_id_equal(&e->fid, &backing.fid, e->path, path)) {
             e->refcount++;
             UNLOCK_MMAP();
             return e;
@@ -125,20 +135,20 @@ SpiceMmapEntry *spice_mmap_acquire(const char *path) {
     UNLOCK_MMAP();
 
     /* Map outside the lock to avoid blocking other threads on filesystem I/O. */
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return NULL;
     struct stat st2;
-    if (fstat(fd, &st2) != 0 || st2.st_size < 0) {
+    if (fstat(fd, &st2) != 0 || !S_ISREG(st2.st_mode) || st2.st_size < 0) {
         close(fd);
         return NULL;
     }
-    fill_file_id_stat(&st2, &fid);
-    size = (size_t)st2.st_size;
-    if (size > 0) {
-        void *p = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    fill_file_id_stat(&st2, &backing.fid);
+    backing.size = (size_t)st2.st_size;
+    if (backing.size > 0) {
+        void *p = mmap(NULL, backing.size, PROT_READ, MAP_PRIVATE, fd, 0);
         close(fd);
         if (p == MAP_FAILED) return NULL;
-        mapped = (const unsigned char *)p;
+        backing.data = (const unsigned char *)p;
     } else {
         close(fd);
     }
@@ -146,50 +156,26 @@ SpiceMmapEntry *spice_mmap_acquire(const char *path) {
 
     SpiceMmapEntry *entry = (SpiceMmapEntry *)calloc(1, sizeof(*entry));
     if (!entry) {
-#ifdef _WIN32
-        if (mapped) UnmapViewOfFile(mapped);
-        if (mh) CloseHandle(mh);
-        CloseHandle(fh);
-#else
-        if (mapped) munmap((void *)mapped, size);
-#endif
+        unmap_entry_backing(&backing);
         return NULL;
     }
+    *entry = backing;
     entry->path = dup_str(path);
     if (!entry->path) {
+        unmap_entry_backing(entry);
         free(entry);
-#ifdef _WIN32
-        if (mapped) UnmapViewOfFile(mapped);
-        if (mh) CloseHandle(mh);
-        CloseHandle(fh);
-#else
-        if (mapped) munmap((void *)mapped, size);
-#endif
         return NULL;
     }
-    entry->fid = fid;
-    entry->data = mapped;
-    entry->size = size;
     entry->refcount = 1;
-#ifdef _WIN32
-    entry->file_handle = fh;
-    entry->map_handle = mh;
-#endif
 
     LOCK_MMAP();
     /* Re-check in case another thread raced us to map the same file identity. */
     for (SpiceMmapEntry *e = g_mmap_head; e != NULL; e = e->next) {
-        if (file_id_equal(&e->fid, &fid, e->path, path)) {
+        if (file_id_equal(&e->fid, &entry->fid, e->path, path)) {
             e->refcount++;
             UNLOCK_MMAP();
+            unmap_entry_backing(entry);
             free(entry->path);
-#ifdef _WIN32
-            if (mapped) UnmapViewOfFile(mapped);
-            if (mh) CloseHandle(mh);
-            CloseHandle(fh);
-#else
-            if (mapped) munmap((void *)mapped, size);
-#endif
             free(entry);
             return e;
         }
@@ -230,13 +216,7 @@ void spice_mmap_release(SpiceMmapEntry *entry) {
     UNLOCK_MMAP();
 
     if (should_free) {
-#ifdef _WIN32
-        if (entry->data) UnmapViewOfFile(entry->data);
-        if (entry->map_handle) CloseHandle(entry->map_handle);
-        if (entry->file_handle) CloseHandle(entry->file_handle);
-#else
-        if (entry->data) munmap((void *)entry->data, entry->size);
-#endif
+        unmap_entry_backing(entry);
         free(entry->path);
         free(entry);
     }

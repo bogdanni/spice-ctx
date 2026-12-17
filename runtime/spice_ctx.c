@@ -1,3 +1,10 @@
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 #include "spice_ctx_internal.h"
 #include "mmap_cache.h"
 #include "spice_spicelib_decls.h"
@@ -9,22 +16,33 @@
 
 static void ctx_destroy(SpiceContext *ctx);
 
-static void signal_ctx_error(SpiceContext *ctx, const char *caller,
-                             const char *short_msg, const char *long_msg) {
+static size_t os_page_size(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (si.dwPageSize >= 4096u) ? (size_t)si.dwPageSize : 4096u;
+#else
+    long ps = sysconf(_SC_PAGESIZE);
+    return (ps >= 4096L) ? (size_t)ps : 4096u;
+#endif
+}
+
+void sctx_signal_error(SpiceContext *ctx, const char *caller,
+                       const char *short_msg, const char *long_msg) {
     sctx_chkin_(ctx, (char *)caller, (ftnlen)strlen(caller));
     sctx_setmsg_(ctx, (char *)long_msg, (ftnlen)strlen(long_msg));
     sctx_sigerr_(ctx, (char *)short_msg, (ftnlen)strlen(short_msg));
     sctx_chkout_(ctx, (char *)caller, (ftnlen)strlen(caller));
 }
 
-/* Copy a lazily allocated SPICELIB state struct while skipping all-zero 4 KB pages
+/* Copy a lazily allocated SPICELIB state struct while skipping all-zero OS pages
  * so untouched tail pages (e.g. 22 MB POOL arrays) remain demand-zero in the OS. */
 static void *clone_slot_sparse(const void *src, size_t size) {
     unsigned char *dst = (unsigned char *)calloc(1, size);
     if (!dst) return NULL;
 
     const unsigned char *s = (const unsigned char *)src;
-    const size_t page = 4096;
+    const size_t page = os_page_size();
     for (size_t off = 0; off < size; off += page) {
         size_t chunk = (size - off < page) ? (size - off) : page;
         size_t i = 0;
@@ -221,46 +239,45 @@ static inline int spkr_cheb_fast(SpiceContext *ctx, integer handle,
     return 1;
 }
 
-static SCTX_NOINLINE int spkr_invalid_epoch(SpiceContext *ctx, const char *caller) {
-    signal_ctx_error(ctx, caller, "SPICE(INVALIDVALUE)",
-                     "Epoch passed to SPK reader must be finite.");
-    return 0;
+static SCTX_NOINLINE int spkr_cheb_slow(SpiceContext *ctx, int is_type3, int status,
+                                        integer *handle, doublereal *descr,
+                                        doublereal *et, doublereal *record) {
+    const char *caller = is_type3 ? "SPKR03" : "SPKR02";
+    if (!isfinite(*et)) {
+        sctx_signal_error(ctx, caller, "SPICE(INVALIDVALUE)",
+                          "Epoch passed to SPK reader must be finite.");
+        return 0;
+    }
+    if (status < 0) {
+        sctx_signal_error(ctx, caller, "SPICE(VALUEOUTOFRANGE)",
+                          "SPK segment metadata or record index is out of valid range.");
+        return 0;
+    }
+    return is_type3
+        ? sctx_spkr03_uncached_(ctx, handle, descr, et, record)
+        : sctx_spkr02_uncached_(ctx, handle, descr, et, record);
 }
 
-static SCTX_NOINLINE int spkr_range_error(SpiceContext *ctx, const char *caller) {
-    signal_ctx_error(ctx, caller, "SPICE(VALUEOUTOFRANGE)",
-                     "SPK segment metadata or record index is out of valid range.");
-    return 0;
-}
-
-static SCTX_NOINLINE int spkr02_slow(SpiceContext *ctx, integer *handle,
-                                     doublereal *descr, doublereal *et, doublereal *record) {
-    return sctx_spkr02_uncached_(ctx, handle, descr, et, record);
+static inline int spkr_cheb_dispatch(SpiceContext *ctx, int is_type3,
+                                     integer *handle, doublereal *descr,
+                                     doublereal *et, doublereal *record) {
+    if (sctx_return_(ctx)) return 0;
+    if (!isfinite(*et)) {
+        return spkr_cheb_slow(ctx, is_type3, 0, handle, descr, et, record);
+    }
+    int st = spkr_cheb_fast(ctx, *handle, descr, *et, record);
+    if (st > 0) return 0;
+    return spkr_cheb_slow(ctx, is_type3, st, handle, descr, et, record);
 }
 
 int sctx_spkr02_(SpiceContext *ctx, integer *handle, doublereal *descr,
                  doublereal *et, doublereal *record) {
-    if (sctx_return_(ctx)) return 0;
-    if (!isfinite(*et)) return spkr_invalid_epoch(ctx, "SPKR02");
-    int st = spkr_cheb_fast(ctx, *handle, descr, *et, record);
-    if (st > 0) return 0;
-    if (st < 0) return spkr_range_error(ctx, "SPKR02");
-    return spkr02_slow(ctx, handle, descr, et, record);
-}
-
-static SCTX_NOINLINE int spkr03_slow(SpiceContext *ctx, integer *handle,
-                                     doublereal *descr, doublereal *et, doublereal *record) {
-    return sctx_spkr03_uncached_(ctx, handle, descr, et, record);
+    return spkr_cheb_dispatch(ctx, 0, handle, descr, et, record);
 }
 
 int sctx_spkr03_(SpiceContext *ctx, integer *handle, doublereal *descr,
                  doublereal *et, doublereal *record) {
-    if (sctx_return_(ctx)) return 0;
-    if (!isfinite(*et)) return spkr_invalid_epoch(ctx, "SPKR03");
-    int st = spkr_cheb_fast(ctx, *handle, descr, *et, record);
-    if (st > 0) return 0;
-    if (st < 0) return spkr_range_error(ctx, "SPKR03");
-    return spkr03_slow(ctx, handle, descr, et, record);
+    return spkr_cheb_dispatch(ctx, 1, handle, descr, et, record);
 }
 
 int sctx_zzctrchk_(SpiceContext *ctx, integer *newctr, integer *oldctr, logical *update) {
@@ -326,35 +343,14 @@ int sctx_zzascii_(SpiceContext *ctx, char *file, char *line, logical *check,
     return sctx_zzascii_uncached_(ctx, file, line, check, termin, file_len, line_len, termin_len);
 }
 
-static void rtrim_ftn_to_c(const char *src, ftnlen len, char *dst, size_t cap) {
-    if (!dst || cap == 0) return;
-    if (!src || len <= 0) { dst[0] = '\0'; return; }
-    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\0')) len--;
-    size_t n = (size_t)len;
-    if (n >= cap) n = cap - 1;
-    memcpy(dst, src, n);
-    dst[n] = '\0';
-}
-
-static void trim_ftn_to_c(const char *src, ftnlen len, char *dst, size_t cap) {
-    if (!dst || cap == 0) return;
-    if (!src || len <= 0) { dst[0] = '\0'; return; }
-    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\0')) len--;
-    while (len > 0 && *src == ' ') { src++; len--; }
-    size_t n = (size_t)len;
-    if (n >= cap) n = cap - 1;
-    memcpy(dst, src, n);
-    dst[n] = '\0';
-}
-
 int sctx_zzddhopn_(SpiceContext *ctx, char *fname, char *method, char *arch,
                    integer *handle, ftnlen fname_len, ftnlen method_len, ftnlen arch_len) {
     int rc = sctx_zzddhopn_uncached_(ctx, fname, method, arch, handle,
                                      fname_len, method_len, arch_len);
     if (!sctx_failed_(ctx) && handle && *handle != 0) {
         char cpath[4096], cmethod[32];
-        rtrim_ftn_to_c(fname, fname_len, cpath, sizeof(cpath));
-        trim_ftn_to_c(method, method_len, cmethod, sizeof(cmethod));
+        sctx_rtrim_ftn_to_c(fname, fname_len, cpath, sizeof(cpath));
+        sctx_trim_ftn_to_c(method, method_len, cmethod, sizeof(cmethod));
         for (char *p = cmethod; *p; p++) *p = (char)toupper((unsigned char)*p);
         int is_writable = (strcmp(cmethod, "READ") != 0);
         if (f2c_rt_pin_handle(&ctx->f2c, (int)*handle, cpath, is_writable) != 0) {
@@ -362,7 +358,7 @@ int sctx_zzddhopn_(SpiceContext *ctx, char *fname, char *method, char *arch,
             integer h = *handle;
             (void)sctx_zzddhcls_uncached_(ctx, &h, arch, &kill_flag, arch_len);
             *handle = 0;
-            signal_ctx_error(ctx, "ZZDDHOPN", "SPICE(MALLOCFAILED)",
+            sctx_signal_error(ctx, "ZZDDHOPN", "SPICE(MALLOCFAILED)",
                              "Failed to allocate handle pin for opened binary file.");
         }
     }
@@ -371,8 +367,10 @@ int sctx_zzddhopn_(SpiceContext *ctx, char *fname, char *method, char *arch,
 
 int sctx_zzddhcls_(SpiceContext *ctx, integer *handle, char *arch, logical *kill, ftnlen arch_len) {
     int h = handle ? (int)*handle : 0;
+    logical was_return = sctx_return_(ctx);
+    logical was_failed = sctx_failed_(ctx);
     int rc = sctx_zzddhcls_uncached_(ctx, handle, arch, kill, arch_len);
-    if (!sctx_failed_(ctx) && h != 0) {
+    if (!was_return && h != 0 && (was_failed || !sctx_failed_(ctx))) {
         f2c_rt_unpin_handle(&ctx->f2c, h);
     }
     return rc;
@@ -385,9 +383,24 @@ int sctx_outmsg_(SpiceContext *ctx, char *list, ftnlen list_len) {
     return rc;
 }
 
+static inline int gf_search_enter(SpiceContext *ctx, const char *caller) {
+    if (ctx->gf_search_depth > 0) {
+        sctx_signal_error(ctx, caller, "SPICE(RECURSIVECALL)",
+                          "Nested GF searches on the same context are not supported.");
+        return 0;
+    }
+    ctx->gf_search_cb_base = ctx->gf_cb_depth;
+    ctx->gf_search_depth++;
+    return 1;
+}
+
+static inline void gf_search_leave(SpiceContext *ctx) {
+    ctx->gf_search_depth--;
+}
+
 int sctx_gfsstp_(SpiceContext *ctx, doublereal *step) {
     if (ctx->gf_search_depth > 0 && ctx->gf_cb_depth > ctx->gf_search_cb_base) {
-        signal_ctx_error(ctx, "GFSSTP", "SPICE(RECURSIVECALL)",
+        sctx_signal_error(ctx, "GFSSTP", "SPICE(RECURSIVECALL)",
                          "Nested GF searches on the same context are not supported.");
         return 0;
     }
@@ -396,15 +409,9 @@ int sctx_gfsstp_(SpiceContext *ctx, doublereal *step) {
 
 int sctx_gfudb_(SpiceContext *ctx, U_fp udfuns, U_fp udfunb, doublereal *step,
                 doublereal *cnfine, doublereal *result) {
-    if (ctx->gf_search_depth > 0) {
-        signal_ctx_error(ctx, "GFUDB", "SPICE(RECURSIVECALL)",
-                         "Nested GF searches on the same context are not supported.");
-        return 0;
-    }
-    ctx->gf_search_cb_base = ctx->gf_cb_depth;
-    ctx->gf_search_depth++;
+    if (!gf_search_enter(ctx, "GFUDB")) return 0;
     int rc = sctx_gfudb_uncached_(ctx, udfuns, udfunb, step, cnfine, result);
-    ctx->gf_search_depth--;
+    gf_search_leave(ctx);
     return rc;
 }
 
@@ -412,16 +419,10 @@ int sctx_gfuds_(SpiceContext *ctx, U_fp udfuns, U_fp udqdec, char *relate, doubl
                 doublereal *adjust, doublereal *step, doublereal *cnfine,
                 integer *mw, integer *nw, doublereal *work, doublereal *result,
                 ftnlen relate_len) {
-    if (ctx->gf_search_depth > 0) {
-        signal_ctx_error(ctx, "GFUDS", "SPICE(RECURSIVECALL)",
-                         "Nested GF searches on the same context are not supported.");
-        return 0;
-    }
-    ctx->gf_search_cb_base = ctx->gf_cb_depth;
-    ctx->gf_search_depth++;
+    if (!gf_search_enter(ctx, "GFUDS")) return 0;
     int rc = sctx_gfuds_uncached_(ctx, udfuns, udqdec, relate, refval, adjust, step,
                                   cnfine, mw, nw, work, result, relate_len);
-    ctx->gf_search_depth--;
+    gf_search_leave(ctx);
     return rc;
 }
 
@@ -432,19 +433,13 @@ int sctx_gfevnt_(SpiceContext *ctx, U_fp udstep, U_fp udrefn, char *gquant, inte
                  U_fp udrepi, U_fp udrepu, U_fp udrepf, integer *mw, integer *nw,
                  doublereal *work, logical *bail, L_fp udbail, doublereal *result,
                  ftnlen gquant_len, ftnlen qpnams_len, ftnlen qcpars_len, ftnlen op_len) {
-    if (ctx->gf_search_depth > 0) {
-        signal_ctx_error(ctx, "GFEVNT", "SPICE(RECURSIVECALL)",
-                         "Nested GF searches on the same context are not supported.");
-        return 0;
-    }
-    ctx->gf_search_cb_base = ctx->gf_cb_depth;
-    ctx->gf_search_depth++;
+    if (!gf_search_enter(ctx, "GFEVNT")) return 0;
     int rc = sctx_gfevnt_uncached_(ctx, udstep, udrefn, gquant, qnpars, qpnams, qcpars,
                                    qdpars, qipars, qlpars, op, refval, tol, adjust,
                                    cnfine, rpt, udrepi, udrepu, udrepf, mw, nw, work,
                                    bail, udbail, result,
                                    gquant_len, qpnams_len, qcpars_len, op_len);
-    ctx->gf_search_depth--;
+    gf_search_leave(ctx);
     return rc;
 }
 
@@ -454,19 +449,13 @@ int sctx_gffove_(SpiceContext *ctx, char *inst, char *tshape, doublereal *raydir
                  S_fp udrepf, logical *bail, L_fp udbail, doublereal *cnfine,
                  doublereal *result, ftnlen inst_len, ftnlen tshape_len,
                  ftnlen target_len, ftnlen tframe_len, ftnlen abcorr_len, ftnlen obsrvr_len) {
-    if (ctx->gf_search_depth > 0) {
-        signal_ctx_error(ctx, "GFFOVE", "SPICE(RECURSIVECALL)",
-                         "Nested GF searches on the same context are not supported.");
-        return 0;
-    }
-    ctx->gf_search_cb_base = ctx->gf_cb_depth;
-    ctx->gf_search_depth++;
+    if (!gf_search_enter(ctx, "GFFOVE")) return 0;
     int rc = sctx_gffove_uncached_(ctx, inst, tshape, raydir, target, tframe, abcorr,
                                    obsrvr, tol, udstep, udrefn, rpt, udrepi, udrepu,
                                    udrepf, bail, udbail, cnfine, result,
                                    inst_len, tshape_len, target_len, tframe_len,
                                    abcorr_len, obsrvr_len);
-    ctx->gf_search_depth--;
+    gf_search_leave(ctx);
     return rc;
 }
 
@@ -478,19 +467,13 @@ int sctx_gfocce_(SpiceContext *ctx, char *occtyp, char *front, char *fshape, cha
                  ftnlen occtyp_len, ftnlen front_len, ftnlen fshape_len,
                  ftnlen fframe_len, ftnlen back_len, ftnlen bshape_len,
                  ftnlen bframe_len, ftnlen abcorr_len, ftnlen obsrvr_len) {
-    if (ctx->gf_search_depth > 0) {
-        signal_ctx_error(ctx, "GFOCCE", "SPICE(RECURSIVECALL)",
-                         "Nested GF searches on the same context are not supported.");
-        return 0;
-    }
-    ctx->gf_search_cb_base = ctx->gf_cb_depth;
-    ctx->gf_search_depth++;
+    if (!gf_search_enter(ctx, "GFOCCE")) return 0;
     int rc = sctx_gfocce_uncached_(ctx, occtyp, front, fshape, fframe, back, bshape,
                                    bframe, abcorr, obsrvr, tol, udstep, udrefn, rpt,
                                    udrepi, udrepu, udrepf, bail, udbail, cnfine, result,
                                    occtyp_len, front_len, fshape_len, fframe_len,
                                    back_len, bshape_len, bframe_len, abcorr_len, obsrvr_len);
-    ctx->gf_search_depth--;
+    gf_search_leave(ctx);
     return rc;
 }
 
@@ -559,9 +542,7 @@ static SpiceContext *ctx_clone(const SpiceContext *base) {
         return NULL;
     }
 
-    dst->err_failed = base->err_failed;
     dst->err_action = base->err_action;
-    dst->err_return = base->err_return;
     dst->trace_off = base->trace_off;
     dst->zzerrorinit_done = base->zzerrorinit_done;
     dst->gf_sigint_ack = sctx_gf_sigint_gen();

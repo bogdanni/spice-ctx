@@ -164,6 +164,8 @@ typedef struct F2cHandlePin {
 } F2cHandlePin;
 
 #define F2C_MAX_UNITS 256
+#define F2C_DAF_CACHE_SLOTS 16u
+#define F2C_DAF_CACHE_MASK  (F2C_DAF_CACHE_SLOTS - 1u)
 
 typedef struct {
     int in_use;
@@ -182,9 +184,10 @@ typedef struct {
 } F2cUnit;
 
 typedef struct {
-    F2cUnit units[F2C_MAX_UNITS];
+    /* Hottest lookup fields at the front for L1 locality (SPKR02/03 & DAFGDA fast paths). */
+    F2cHandlePin *daf_cache[F2C_DAF_CACHE_SLOTS];
     F2cHandlePin *handle_pins;
-    F2cHandlePin *last_daf_pin;
+    F2cUnit units[F2C_MAX_UNITS];
     /* Active I/O statement cursor (replaces libf2c globals f__curunit, f__elist, etc.). */
     int cur_unit_idx;
     int32_t cur_rec;
@@ -197,6 +200,37 @@ typedef struct {
     size_t line_len;
     size_t line_pos;
 } F2cRuntime;
+
+/* Shared Fortran-string trimming helpers. */
+static inline size_t sctx_ftn_trimmed_len(const char *s, ftnlen len) {
+    if (!s || len <= 0) return 0;
+    size_t n = (size_t)len;
+    while (n > 0 && s[n - 1] == ' ') n--;
+    return n;
+}
+
+static inline size_t sctx_rtrim_ftn_to_c(const char *src, ftnlen len, char *dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    if (!src || len <= 0) { dst[0] = '\0'; return 0; }
+    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\0')) len--;
+    size_t n = (size_t)len;
+    if (n >= cap) n = cap - 1;
+    if (n > 0) memcpy(dst, src, n);
+    dst[n] = '\0';
+    return n;
+}
+
+static inline size_t sctx_trim_ftn_to_c(const char *src, ftnlen len, char *dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    if (!src || len <= 0) { dst[0] = '\0'; return 0; }
+    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\0')) len--;
+    while (len > 0 && *src == ' ') { src++; len--; }
+    size_t n = (size_t)len;
+    if (n >= cap) n = cap - 1;
+    if (n > 0) memcpy(dst, src, n);
+    dst[n] = '\0';
+    return n;
+}
 
 void f2c_rt_init(F2cRuntime *rt);
 int  f2c_rt_clone(F2cRuntime *dst, const F2cRuntime *src);

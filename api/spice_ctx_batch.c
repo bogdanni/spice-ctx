@@ -6,21 +6,9 @@
 #include <math.h>
 #include <string.h>
 
-/* Safe symmetric epoch bound for SPICELIB calendar formatting (~ +/-3.17 Myr from J2000),
- * keeping TTRANS 32-bit day numbers well within INT32_MIN..INT32_MAX. */
-#define SPICE_ET2UTC_MAX_ABS_ET 1.0e14
-
-static void signal_batch_error(SpiceContext *ctx, const char *caller,
-                               const char *short_msg, const char *long_msg) {
-    sctx_chkin_(ctx, (char *)caller, (ftnlen)strlen(caller));
-    sctx_setmsg_(ctx, (char *)long_msg, (ftnlen)strlen(long_msg));
-    sctx_sigerr_(ctx, (char *)short_msg, (ftnlen)strlen(short_msg));
-    sctx_chkout_(ctx, (char *)caller, (ftnlen)strlen(caller));
-}
-
 static int check_finite_epoch(SpiceContext *ctx, const char *caller, double epoch) {
     if (!isfinite(epoch)) {
-        signal_batch_error(ctx, caller, "SPICE(INVALIDVALUE)", "Epoch must be finite.");
+        sctx_signal_error(ctx, caller, "SPICE(INVALIDVALUE)", "Epoch must be finite.");
         return -1;
     }
     return 0;
@@ -28,28 +16,22 @@ static int check_finite_epoch(SpiceContext *ctx, const char *caller, double epoc
 
 static int check_et2utc_epoch(SpiceContext *ctx, const char *caller, double et) {
     if (!isfinite(et)) {
-        signal_batch_error(ctx, caller, "SPICE(INVALIDVALUE)", "Epoch passed to et2utc must be finite.");
+        sctx_signal_error(ctx, caller, "SPICE(INVALIDVALUE)", "Epoch passed to et2utc must be finite.");
         return -1;
     }
     if (fabs(et) > SPICE_ET2UTC_MAX_ABS_ET) {
-        signal_batch_error(ctx, caller, "SPICE(VALUEOUTOFRANGE)",
+        sctx_signal_error(ctx, caller, "SPICE(VALUEOUTOFRANGE)",
                            "Epoch passed to et2utc is outside the supported calendar range [-1e14, 1e14] s.");
         return -1;
     }
     return 0;
 }
 
-static size_t ftn_trimmed_len(const char *fbuf, size_t cap) {
-    size_t n = cap;
-    while (n > 0 && fbuf[n - 1] == ' ') n--;
-    return n;
-}
-
 static int copy_ftn_exact(SpiceContext *ctx, const char *caller,
                           const char *fbuf, size_t fcap, char *dst, int lenout) {
-    size_t tlen = ftn_trimmed_len(fbuf, fcap);
+    size_t tlen = sctx_ftn_trimmed_len(fbuf, (ftnlen)fcap);
     if (tlen >= (size_t)lenout) {
-        signal_batch_error(ctx, caller, "SPICE(STRINGTOOSHORT)",
+        sctx_signal_error(ctx, caller, "SPICE(STRINGTOOSHORT)",
                            "Output string buffer is too small for the formatted result.");
         return -1;
     }
@@ -76,12 +58,12 @@ int spice_unitim_batch(SpiceContext *ctx, int n, const double *epochs,
     if (sctx_failed_(ctx)) return -1;
     if (n <= 0) return 0;
     if (!epochs || !insys || !outsys || !out) {
-        signal_batch_error(ctx, "spice_unitim_batch", "SPICE(NULLPOINTER)",
+        sctx_signal_error(ctx, "spice_unitim_batch", "SPICE(NULLPOINTER)",
                            "Null pointer passed to spice_unitim_batch.");
         return -1;
     }
     if (!*insys || !*outsys) {
-        signal_batch_error(ctx, "spice_unitim_batch", "SPICE(EMPTYSTRING)",
+        sctx_signal_error(ctx, "spice_unitim_batch", "SPICE(EMPTYSTRING)",
                            "Empty time system string passed to spice_unitim_batch.");
         return -1;
     }
@@ -92,15 +74,9 @@ int spice_unitim_batch(SpiceContext *ctx, int n, const double *epochs,
     ftnlen in_len = (ftnlen)strlen(insys);
     ftnlen out_len = (ftnlen)strlen(outsys);
     for (int i = 0; i < n; i++) {
-        if (check_finite_epoch(ctx, "spice_unitim_batch", epochs[i]) != 0) return -1;
         doublereal ep = epochs[i];
         doublereal val = sctx_unitim_(ctx, &ep, (char *)insys, (char *)outsys, in_len, out_len);
         if (sctx_failed_(ctx)) return -1;
-        if (!isfinite(val)) {
-            signal_batch_error(ctx, "spice_unitim_batch", "SPICE(NUMERICOVERFLOW)",
-                               "Converted epoch overflowed to a non-finite value.");
-            return -1;
-        }
         out[i] = val;
     }
     return 0;
@@ -113,12 +89,12 @@ int spice_spkezp_batch(SpiceContext *ctx, int targ, int n, const double *ets,
     if (sctx_failed_(ctx)) return -1;
     if (n <= 0) return 0;
     if (!ets || !ref || !abcorr || !ptarg) {
-        signal_batch_error(ctx, "spice_spkezp_batch", "SPICE(NULLPOINTER)",
+        sctx_signal_error(ctx, "spice_spkezp_batch", "SPICE(NULLPOINTER)",
                            "Null pointer passed to spice_spkezp_batch.");
         return -1;
     }
     if (!*ref || !*abcorr) {
-        signal_batch_error(ctx, "spice_spkezp_batch", "SPICE(EMPTYSTRING)",
+        sctx_signal_error(ctx, "spice_spkezp_batch", "SPICE(EMPTYSTRING)",
                            "Empty string passed to spice_spkezp_batch.");
         return -1;
     }
@@ -145,12 +121,12 @@ int spice_spkez_batch(SpiceContext *ctx, int targ, int n, const double *ets,
     if (sctx_failed_(ctx)) return -1;
     if (n <= 0) return 0;
     if (!ets || !ref || !abcorr || !starg) {
-        signal_batch_error(ctx, "spice_spkez_batch", "SPICE(NULLPOINTER)",
+        sctx_signal_error(ctx, "spice_spkez_batch", "SPICE(NULLPOINTER)",
                            "Null pointer passed to spice_spkez_batch.");
         return -1;
     }
     if (!*ref || !*abcorr) {
-        signal_batch_error(ctx, "spice_spkez_batch", "SPICE(EMPTYSTRING)",
+        sctx_signal_error(ctx, "spice_spkez_batch", "SPICE(EMPTYSTRING)",
                            "Empty string passed to spice_spkez_batch.");
         return -1;
     }
@@ -176,12 +152,12 @@ int spice_pxform_batch(SpiceContext *ctx, const char *from, const char *to,
     if (sctx_failed_(ctx)) return -1;
     if (n <= 0) return 0;
     if (!from || !to || !ets || !rotate) {
-        signal_batch_error(ctx, "spice_pxform_batch", "SPICE(NULLPOINTER)",
+        sctx_signal_error(ctx, "spice_pxform_batch", "SPICE(NULLPOINTER)",
                            "Null pointer passed to spice_pxform_batch.");
         return -1;
     }
     if (!*from || !*to) {
-        signal_batch_error(ctx, "spice_pxform_batch", "SPICE(EMPTYSTRING)",
+        sctx_signal_error(ctx, "spice_pxform_batch", "SPICE(EMPTYSTRING)",
                            "Empty frame name passed to spice_pxform_batch.");
         return -1;
     }
@@ -226,17 +202,17 @@ int spice_et2utc_batch(SpiceContext *ctx, int n, const double *ets,
     if (sctx_failed_(ctx)) return -1;
     if (n <= 0) return 0;
     if (!ets || !format || !utcstr) {
-        signal_batch_error(ctx, "spice_et2utc_batch", "SPICE(NULLPOINTER)",
+        sctx_signal_error(ctx, "spice_et2utc_batch", "SPICE(NULLPOINTER)",
                            "Null pointer passed to spice_et2utc_batch.");
         return -1;
     }
     if (!*format) {
-        signal_batch_error(ctx, "spice_et2utc_batch", "SPICE(EMPTYSTRING)",
+        sctx_signal_error(ctx, "spice_et2utc_batch", "SPICE(EMPTYSTRING)",
                            "Empty format string passed to spice_et2utc_batch.");
         return -1;
     }
     if (lenout <= 1) {
-        signal_batch_error(ctx, "spice_et2utc_batch", "SPICE(STRINGTOOSHORT)",
+        sctx_signal_error(ctx, "spice_et2utc_batch", "SPICE(STRINGTOOSHORT)",
                            "Output string length too small for UTC string.");
         return -1;
     }
@@ -275,17 +251,17 @@ int spice_sce2s_batch(SpiceContext *ctx, int sc, int n, const double *ets,
     if (sctx_failed_(ctx)) return -1;
     if (n <= 0) return 0;
     if (!ets || !sclkch) {
-        signal_batch_error(ctx, "spice_sce2s_batch", "SPICE(NULLPOINTER)",
+        sctx_signal_error(ctx, "spice_sce2s_batch", "SPICE(NULLPOINTER)",
                            "Null pointer passed to spice_sce2s_batch.");
         return -1;
     }
     if (lenout <= 1) {
-        signal_batch_error(ctx, "spice_sce2s_batch", "SPICE(STRINGTOOSHORT)",
+        sctx_signal_error(ctx, "spice_sce2s_batch", "SPICE(STRINGTOOSHORT)",
                            "Output string length too small for SCLK string.");
         return -1;
     }
     if (sc == INT32_MIN) {
-        signal_batch_error(ctx, "spice_sce2s_batch", "SPICE(VALUEOUTOFRANGE)",
+        sctx_signal_error(ctx, "spice_sce2s_batch", "SPICE(VALUEOUTOFRANGE)",
                            "Spacecraft clock ID INT32_MIN is out of range.");
         return -1;
     }
@@ -311,7 +287,7 @@ int spice_recgeo_batch(SpiceContext *ctx, int n, const double rectan[][3],
     if (sctx_failed_(ctx)) return -1;
     if (n <= 0) return 0;
     if (!rectan || !out) {
-        signal_batch_error(ctx, "spice_recgeo_batch", "SPICE(NULLPOINTER)",
+        sctx_signal_error(ctx, "spice_recgeo_batch", "SPICE(NULLPOINTER)",
                            "Null pointer passed to spice_recgeo_batch.");
         return -1;
     }
@@ -333,7 +309,7 @@ int spice_m2eul_batch(SpiceContext *ctx, int n, const double r[][3][3],
     if (sctx_failed_(ctx)) return -1;
     if (n <= 0) return 0;
     if (!r || !out) {
-        signal_batch_error(ctx, "spice_m2eul_batch", "SPICE(NULLPOINTER)",
+        sctx_signal_error(ctx, "spice_m2eul_batch", "SPICE(NULLPOINTER)",
                            "Null pointer passed to spice_m2eul_batch.");
         return -1;
     }
@@ -356,7 +332,7 @@ int spice_m2q_batch(SpiceContext *ctx, int n, const double r[][3][3], double out
     if (sctx_failed_(ctx)) return -1;
     if (n <= 0) return 0;
     if (!r || !out) {
-        signal_batch_error(ctx, "spice_m2q_batch", "SPICE(NULLPOINTER)",
+        sctx_signal_error(ctx, "spice_m2q_batch", "SPICE(NULLPOINTER)",
                            "Null pointer passed to spice_m2q_batch.");
         return -1;
     }

@@ -5,6 +5,10 @@
 
 typedef struct SpiceTimeCache SpiceTimeCache;
 
+/* Safe symmetric epoch bound for SPICELIB calendar formatting (~ +/-3.17 Myr from J2000),
+ * keeping TTRANS 32-bit day numbers well within INT32_MIN..INT32_MAX. */
+#define SPICE_ET2UTC_MAX_ABS_ET 1.0e14
+
 SpiceTimeCache *spice_time_cache_clone(const SpiceTimeCache *src);
 void            spice_time_cache_destroy(SpiceTimeCache *cache);
 

@@ -54,5 +54,31 @@ int sctx_trcoff_(SpiceContext *ctx);
 int sctx_gf_sigint_acquire(void);
 int sctx_gf_sigint_release(void);
 uint64_t sctx_gf_sigint_gen(void);
+void sctx_signal_error(SpiceContext *ctx, const char *caller,
+                       const char *short_msg, const char *long_msg);
+
+static inline void sctx_read_pool_state(const SpiceContext *ctx, int *init, integer ctr[2]) {
+    if (ctx->s_pool_0_ && !ctx->s_pool_0_->first) {
+        *init = 1;
+        ctr[0] = ctx->s_pool_0_->subctr[0];
+        ctr[1] = ctx->s_pool_0_->subctr[1];
+    } else {
+        *init = 0;
+        ctr[0] = 0;
+        ctr[1] = 0;
+    }
+}
+
+static inline void sctx_read_bod_state(const SpiceContext *ctx, int *init, integer ctr[2]) {
+    if (ctx->s_zzbodtrn_0_ && !ctx->s_zzbodtrn_0_->first && !ctx->s_zzbodtrn_0_->nodata) {
+        *init = 1;
+        ctr[0] = ctx->s_zzbodtrn_0_->subctr[0];
+        ctr[1] = ctx->s_zzbodtrn_0_->subctr[1];
+    } else {
+        *init = 0;
+        ctr[0] = 0;
+        ctr[1] = 0;
+    }
+}
 
 #endif /* SPICE_CTX_INTERNAL_H */
