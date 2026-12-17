@@ -11,6 +11,7 @@
 #endif
 
 #include "spice_ctx_internal.h"
+#include "file_path.h"
 #include "mmap_cache.h"
 
 #include <ctype.h>
@@ -21,7 +22,13 @@
 static inline int     fseek64(FILE *fp, int64_t off, int whence) { return _fseeki64(fp, off, whence); }
 static inline int64_t ftell64(FILE *fp)                          { return _ftelli64(fp); }
 static inline char   *dup_cstr(const char *s)                    { return _strdup(s); }
+static FILE *wide_fopen(const char *path, const wchar_t *mode) {
+    wchar_t wide[SCTX_PATH_CAP];
+    return sctx_wide_path(path, wide) ? _wfopen(wide, mode) : NULL;
+}
+#define path_fopen(path, mode) wide_fopen(path, L##mode)
 #else
+#define path_fopen fopen
 static inline int     fseek64(FILE *fp, int64_t off, int whence) { return fseeko(fp, (off_t)off, whence); }
 static inline int64_t ftell64(FILE *fp)                          { return (int64_t)ftello(fp); }
 static inline char   *dup_cstr(const char *s)                    { return strdup(s); }
@@ -345,7 +352,7 @@ int f2c_rt_clone(F2cRuntime *dst, const F2cRuntime *src) {
                 goto fail;
             }
 #else
-            du->fp = fopen(su->filename, "rb");
+            du->fp = path_fopen(su->filename, "rb");
             if (!du->fp) goto fail;
             uint64_t dev = 0, ino = 0;
             if (!get_fp_file_id(du->fp, &dev, &ino) ||
@@ -541,7 +548,9 @@ logical l_ge(char *a, char *b, ftnlen la, ftnlen lb) { return s_cmp(a, b, la, lb
 static FILE *fopen_exclusive_new(const char *path, int is_formatted) {
 #ifdef _WIN32
     int flags = _O_CREAT | _O_EXCL | _O_RDWR | (is_formatted ? _O_TEXT : _O_BINARY);
-    int fd = _open(path, flags, _S_IREAD | _S_IWRITE);
+    wchar_t wide[SCTX_PATH_CAP];
+    if (!sctx_wide_path(path, wide)) return NULL;
+    int fd = _wopen(wide, flags, _S_IREAD | _S_IWRITE);
     if (fd < 0) return NULL;
     FILE *fp = _fdopen(fd, is_formatted ? "w+" : "w+b");
     if (!fp) _close(fd);
@@ -557,7 +566,7 @@ static FILE *fopen_exclusive_new(const char *path, int is_formatted) {
 
 static FILE *fopen_append_create(const char *path, int is_formatted) {
 #ifdef _WIN32
-    return fopen(path, is_formatted ? "a" : "ab");
+    return wide_fopen(path, is_formatted ? L"a" : L"ab");
 #else
     int fd = open(path, O_CREAT | O_WRONLY | O_APPEND, 0666);
     if (fd < 0) return NULL;
@@ -574,7 +583,7 @@ integer f_open(SpiceContext *ctx, olist *a) {
     F2cUnit *u = &rt->units[a->ounit];
     (void)close_unit(u);
 
-    char path[4096];
+    char path[SCTX_PATH_CAP];
     path[0] = '\0';
     if (a->ofnm && a->ofnmlen > 0) {
         sctx_rtrim_ftn_to_c(a->ofnm, a->ofnmlen, path, sizeof(path));
@@ -615,12 +624,12 @@ integer f_open(SpiceContext *ctx, olist *a) {
             if (!wpin->has_orig_fid) return 105;
             errno = 0;
             int opened_writable = 1;
-            FILE *wfp = fopen(path, "r+b");
+            FILE *wfp = path_fopen(path, "r+b");
             if (!wfp && (errno == EACCES || errno == EPERM || errno == EROFS)) {
                 /* Match stock CSPICE: a read-only file opened via dafopw_c can still
                  * reconnect for reads after UTSIZE=23 unit eviction. */
                 errno = 0;
-                wfp = fopen(path, "rb");
+                wfp = path_fopen(path, "rb");
                 opened_writable = 0;
             }
             if (!wfp) return errno ? errno : 103;
@@ -679,16 +688,16 @@ integer f_open(SpiceContext *ctx, olist *a) {
             u->is_writable = 1;
         }
     } else if (is_old) {
-        u->fp = fopen(path, "rb");
+        u->fp = path_fopen(path, "rb");
         if (!u->fp) return errno ? errno : 104;
         u->has_fid = get_fp_file_id(u->fp, &u->orig_dev, &u->orig_ino);
     } else {
         /* STATUS='UNKNOWN' / omitted: open existing without truncating (matching libf2c),
          * falling back to creating a new file. */
-        u->fp = fopen(path, is_formatted ? "r+" : "r+b");
+        u->fp = is_formatted ? path_fopen(path, "r+") : path_fopen(path, "r+b");
         if (!u->fp) {
             errno = 0;
-            u->fp = fopen(path, is_formatted ? "w+" : "w+b");
+            u->fp = is_formatted ? path_fopen(path, "w+") : path_fopen(path, "w+b");
         }
         if (!u->fp) return errno ? errno : 104;
         u->is_writable = 1;
@@ -716,7 +725,7 @@ integer f_clos(SpiceContext *ctx, cllist *a) {
 #ifdef _WIN32
         /* CRT fopen/_open handles lack DELETE access for SetFileInformationByHandle.
          * Record the file identity, close the unit (releasing both FILE* and mmap view),
-         * verify the path still refers to the same file, then DeleteFileA. */
+         * verify the path still refers to the same file, then DeleteFileW. */
         uint64_t orig_dev = 0, orig_ino = 0;
         int has_id = 0;
         if (u->fp) {
@@ -726,13 +735,14 @@ integer f_clos(SpiceContext *ctx, cllist *a) {
             orig_ino = u->mmap_entry->fid.ino;
             has_id = 1;
         }
-        char *del_path = dup_cstr(u->filename);
+        wchar_t del_path[SCTX_PATH_CAP];
+        int have_path = sctx_wide_path(u->filename, del_path);
         int close_rc = close_unit(u);
-        if (!del_path) return close_rc != 0 ? close_rc : ENOMEM;
+        if (!have_path) return close_rc != 0 ? close_rc : 114;
 
         int can_delete = !has_id;
         if (has_id) {
-            HANDLE fh = CreateFileA(del_path, 0,
+            HANDLE fh = CreateFileW(del_path, 0,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
             if (fh != INVALID_HANDLE_VALUE) {
@@ -747,13 +757,12 @@ integer f_clos(SpiceContext *ctx, cllist *a) {
                 CloseHandle(fh);
             }
         }
-        if (can_delete && !DeleteFileA(del_path)) {
+        if (can_delete && !DeleteFileW(del_path)) {
             DWORD err = GetLastError();
             if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
                 rc = 114;
             }
         }
-        free(del_path);
         return close_rc != 0 ? close_rc : rc;
 #else
         /* Verify path still refers to the same inode while the descriptor is still open
@@ -789,7 +798,7 @@ integer f_inqu(SpiceContext *ctx, inlist *a) {
     F2cRuntime *rt = &ctx->f2c;
     F2cUnit *u = NULL;
     int unit_num = -1;
-    char path[4096];
+    char path[SCTX_PATH_CAP];
     path[0] = '\0';
 
     if (a->infile && a->infilen > 0) {
@@ -820,7 +829,8 @@ integer f_inqu(SpiceContext *ctx, inlist *a) {
         if (a->inex) {
             /* Match stock CSPICE inquire.c: access() avoids 32-bit stat size overflow (>2 GB on Windows). */
 #ifdef _WIN32
-            *a->inex = (_access(path, 0) == 0) ? TRUE_ : FALSE_;
+            wchar_t wide[SCTX_PATH_CAP];
+            *a->inex = (sctx_wide_path(path, wide) && _waccess(wide, 0) == 0) ? TRUE_ : FALSE_;
 #else
             *a->inex = (access(path, F_OK) == 0) ? TRUE_ : FALSE_;
 #endif
@@ -869,7 +879,7 @@ integer f_rew(SpiceContext *ctx, alist *a) {
 static int upgrade_mmap_unit_for_write(F2cRuntime *rt, F2cUnit *u) {
     if (u->fp) return 0;
     if (!u->filename) return 105;
-    FILE *fp = fopen(u->filename, "r+b");
+    FILE *fp = path_fopen(u->filename, "r+b");
     if (!fp) return errno ? errno : 105;
 
     /* Verify the reopened file matches the originally mapped file identity so

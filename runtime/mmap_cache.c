@@ -5,7 +5,7 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "file_path.h"
 static SRWLOCK g_mmap_lock = SRWLOCK_INIT;
 #define LOCK_MMAP()   AcquireSRWLockExclusive(&g_mmap_lock)
 #define UNLOCK_MMAP() ReleaseSRWLockExclusive(&g_mmap_lock)
@@ -82,7 +82,9 @@ SpiceMmapEntry *spice_mmap_acquire(const char *path) {
     memset(&backing, 0, sizeof(backing));
 
 #ifdef _WIN32
-    HANDLE fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    wchar_t wide[SCTX_PATH_CAP];
+    if (!sctx_wide_path(path, wide)) return NULL;
+    HANDLE fh = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (fh == INVALID_HANDLE_VALUE) return NULL;
 

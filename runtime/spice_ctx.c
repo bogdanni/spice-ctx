@@ -6,6 +6,7 @@
 #endif
 
 #include "spice_ctx_internal.h"
+#include "file_path.h"
 #include "spice_spicelib_decls.h"
 #include "spice_ctx.h"
 
@@ -211,7 +212,7 @@ int sctx_zzddhopn_(SpiceContext *ctx, char *fname, char *method, char *arch,
     int rc = sctx_zzddhopn_uncached_(ctx, fname, method, arch, handle,
                                      fname_len, method_len, arch_len);
     if (!sctx_failed_(ctx) && handle && *handle != 0) {
-        char cpath[4096], cmethod[32];
+        char cpath[SCTX_PATH_CAP], cmethod[32];
         sctx_rtrim_ftn_to_c(fname, fname_len, cpath, sizeof(cpath));
         sctx_trim_ftn_to_c(method, method_len, cmethod, sizeof(cmethod));
         for (char *p = cmethod; *p; p++) *p = (char)toupper((unsigned char)*p);

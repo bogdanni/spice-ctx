@@ -12,8 +12,21 @@
 #include <windows.h>
 #include <io.h>
 #include <process.h>
-#define unlink _unlink
+#include <wchar.h>
 #define getpid _getpid
+static FILE *test_fopen_wb(const char *path) {
+    wchar_t wide[1024];
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 1024)
+        ? _wfopen(wide, L"wb")
+        : NULL;
+}
+static int test_unlink(const char *path) {
+    wchar_t wide[1024];
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 1024)
+        ? _wunlink(wide)
+        : -1;
+}
+#define unlink test_unlink
 typedef HANDLE pthread_t;
 typedef CRITICAL_SECTION pthread_mutex_t;
 #define PTHREAD_MUTEX_INITIALIZER {0}
@@ -46,12 +59,26 @@ static int pthread_join(pthread_t th, void **ret) {
     return 0;
 }
 static const char *test_tmp_dir(void) {
-    const char *t = getenv("TEMP");
-    return (t && *t) ? t : ".";
+    static char utf8[1024];
+    if (!utf8[0]) {
+        wchar_t wide[512];
+        DWORD n = GetTempPathW(512, wide);
+        if (n > 0 && n < 512) {
+            while (n > 1 && (wide[n - 1] == L'\\' || wide[n - 1] == L'/') &&
+                   !(n == 3 && wide[1] == L':')) {
+                wide[--n] = L'\0';
+            }
+            if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8, (int)sizeof(utf8), NULL, NULL) > 0)
+                return utf8;
+        }
+        return ".";
+    }
+    return utf8;
 }
 #else
 #include <pthread.h>
 #include <unistd.h>
+static FILE *test_fopen_wb(const char *path) { return fopen(path, "wb"); }
 static void test_mutex_init(pthread_mutex_t *m) { pthread_mutex_init(m, NULL); }
 static void test_mutex_destroy(pthread_mutex_t *m) { pthread_mutex_destroy(m); }
 static void test_mutex_lock(pthread_mutex_t *m) { pthread_mutex_lock(m); }
@@ -148,7 +175,7 @@ static const char *SYNTH_SCLK =
     "\\begintext\n";
 
 static void write_text_file(const char *path, const char *text) {
-    FILE *fp = fopen(path, "wb");
+    FILE *fp = test_fopen_wb(path);
     CHECK(fp != NULL);
     CHECK(fwrite(text, 1, strlen(text), fp) == strlen(text));
     fclose(fp);
@@ -250,7 +277,7 @@ static void create_synth_spk(const char *path, double phase_offset) {
     CHECK(fclose(fp) == 0);
     CHECK(rename(tmp_path, path) == 0);
 #else
-    FILE *fp = fopen(path, "wb");
+    FILE *fp = test_fopen_wb(path);
     CHECK(fp != NULL);
     CHECK(fwrite(buf, 1024, (size_t)total_recs, fp) == (size_t)total_recs);
     CHECK(fclose(fp) == 0);
@@ -1065,7 +1092,57 @@ static void run_regressions(const char *tmp, int pid, const char *lsk, const cha
     spice_ctx_free(sctx);
     unlink(spaced);
 
-#ifndef _WIN32
+#ifdef _WIN32
+    /* Exercise Unicode directory + filenames through stdio, mmap, inquire, create, and clone. */
+    {
+        wchar_t wtmp[512], udir[544], src_lsk[512], src_spk[512];
+        wchar_t dst_lsk[600], dst_spk[600], dst_new[600];
+        char u_lsk[2048], u_spk[2048], u_new[2048];
+        CHECK(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, tmp, -1, wtmp, 512));
+        CHECK(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, lsk, -1, src_lsk, 512));
+        CHECK(MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, spk, -1, src_spk, 512));
+        CHECK(swprintf(udir, 544, L"%ls\\spice_ctx_caf\x00e9_\x03b1_%d", wtmp, pid) > 0);
+        CHECK(CreateDirectoryW(udir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+        CHECK(swprintf(dst_lsk, 600, L"%ls\\lsk caf\x00e9.tls", udir) > 0);
+        CHECK(swprintf(dst_spk, 600, L"%ls\\spk \x03b1.bsp", udir) > 0);
+        CHECK(swprintf(dst_new, 600, L"%ls\\new \x03b1.bsp", udir) > 0);
+        CHECK(CopyFileW(src_lsk, dst_lsk, FALSE));
+        CHECK(CopyFileW(src_spk, dst_spk, FALSE));
+        (void)DeleteFileW(dst_new);
+        CHECK(WideCharToMultiByte(CP_UTF8, 0, dst_lsk, -1, u_lsk, sizeof(u_lsk), NULL, NULL));
+        CHECK(WideCharToMultiByte(CP_UTF8, 0, dst_spk, -1, u_spk, sizeof(u_spk), NULL, NULL));
+        CHECK(WideCharToMultiByte(CP_UTF8, 0, dst_new, -1, u_new, sizeof(u_new), NULL, NULL));
+
+        SpiceContext *unicode = spice_ctx_new();
+        CHECK(unicode != NULL);
+        CHECK(spice_exists(unicode, u_lsk) == SPICETRUE);
+        CHECK(spice_exists(unicode, u_spk) == SPICETRUE);
+        spice_furnsh(unicode, u_lsk);
+        spice_furnsh(unicode, u_spk);
+        CHECK(!spice_failed(unicode));
+
+        SpiceContext *uclone = spice_ctx_clone(unicode);
+        CHECK(uclone != NULL);
+        double et, pos[3], lt;
+        spice_utc2et(uclone, "2022-03-10T00:00:00", &et);
+        CHECK(!spice_failed(uclone));
+        spice_spkezp(uclone, 399, et, "J2000", "NONE", 10, pos, &lt);
+        CHECK(!spice_failed(uclone) && lt > 0.0);
+
+        SpiceInt nh = 0;
+        spice_spkopn(unicode, u_new, "UNICODE_NEW", 0, &nh);
+        CHECK(!spice_failed(unicode) && nh != 0);
+        spice_dafcls(unicode, nh);
+        CHECK(!spice_failed(unicode) && spice_exists(unicode, u_new) == SPICETRUE);
+
+        spice_ctx_free(uclone);
+        spice_ctx_free(unicode);
+        CHECK(DeleteFileW(dst_new));
+        CHECK(DeleteFileW(dst_lsk));
+        CHECK(DeleteFileW(dst_spk));
+        CHECK(RemoveDirectoryW(udir));
+    }
+#else
     /* 8. Atomic SPK replacement via rename() keeps existing contexts on old mmap
      *    even when reading a previously uncached record after replacement. */
     {
