@@ -1,8 +1,11 @@
 /*
- * Multi-slot O(1) per-context caches for SPICELIB name/frame/abcorr lookups:
- *   - Frame names:   sctx_zznamfrm_ / sctx_namfrm_   (validated vs POOL subctr)
- *   - Body names:    sctx_zzbods2c_ / sctx_bods2c_   (validated vs POOL + ZZBODTRN subctr)
- *   - Abcorr strings: sctx_zzprscor_                 (pure 15-entry fast parser)
+ * Multi-slot O(1) per-context caches for SPICELIB name/frame/metadata lookups:
+ *   - Frame names:    sctx_zznamfrm_ / sctx_namfrm_ (validated vs POOL subctr)
+ *   - Frame info:     sctx_frinfo_                  (validated vs POOL subctr)
+ *   - TK frames:      sctx_tkfram_                  (validated vs POOL subctr)
+ *   - Body names:     sctx_zzbods2c_ / sctx_bods2c_ (validated vs POOL + ZZBODTRN subctr)
+ *   - Abcorr strings: sctx_zzprscor_                (pure 15-entry fast parser)
+ *   - CK metadata:    sctx_ckmeta_ / sctx_zzsclk_   (validated vs POOL subctr)
  *
  * Eliminates NAIF's 1-slot SVCTR cache thrashing when alternating across
  * multiple targets, observers, reference frames, or aberration corrections.
@@ -20,11 +23,38 @@
 #define NAME_CACHE_SLOTS 128u /* Power of 2; ~50% max load before reset */
 #define NAME_CACHE_MASK  (NAME_CACHE_SLOTS - 1u)
 #define NAME_CACHE_MAX_LOAD 80u
-#define NAME_KEY_MAX     64u
+#define NAME_KEY_MAX     40u  /* Frame names <= 32, body names <= 36; keeps NameSlot 64 B */
 
 #define FRINFO_CACHE_SLOTS 64u
 #define FRINFO_CACHE_MASK  (FRINFO_CACHE_SLOTS - 1u)
 #define FRINFO_CACHE_MAX_LOAD 40u
+
+#define TKFRAM_CACHE_SLOTS 64u
+#define TKFRAM_CACHE_MASK  (TKFRAM_CACHE_SLOTS - 1u)
+#define TKFRAM_CACHE_MAX_LOAD 40u
+
+#define CKMETA_CACHE_SLOTS 32u
+#define CKMETA_CACHE_MASK  (CKMETA_CACHE_SLOTS - 1u)
+#define CKMETA_CACHE_MAX_LOAD 20u
+
+#define ZZSCLK_CACHE_SLOTS 32u
+#define ZZSCLK_CACHE_MASK  (ZZSCLK_CACHE_SLOTS - 1u)
+#define ZZSCLK_CACHE_MAX_LOAD 20u
+
+typedef struct {
+    uint32_t gen;
+    integer  ckid;
+    uint8_t  has_sclk;
+    uint8_t  has_spk;
+    integer  sclk_id;
+    integer  spk_id;
+} CkmetaSlot;
+
+typedef struct {
+    uint32_t gen;
+    integer  sclkid;
+    logical  ok;
+} ZzsclkSlot;
 
 typedef struct {
     uint32_t gen;
@@ -35,6 +65,13 @@ typedef struct {
 } FrinfoSlot;
 
 typedef struct {
+    uint32_t   gen;
+    integer    frcode;
+    integer    frame;
+    doublereal rot[9];
+} TkframSlot;
+
+typedef struct {
     uint64_t hash;
     uint32_t gen;
     uint16_t len;
@@ -42,38 +79,46 @@ typedef struct {
     char     key[NAME_KEY_MAX];
 } NameSlot;
 
-struct SpiceNameCache {
-    /* Frame-name table (invalidated on POOL subctr change) */
-    int      frm_pool_init;
-    integer  frm_pool_ctr[2];
-    uint32_t frm_gen;
-    uint32_t frm_used;
-    NameSlot frm[NAME_CACHE_SLOTS];
+typedef struct {
+    int      pool_init;
+    integer  pool_ctr[2];
+    uint32_t gen;
+    uint32_t used;
+} PoolTableMeta;
 
-    /* Frame-info table (frinfo_, invalidated on POOL subctr change) */
-    int        fri_pool_init;
-    integer    fri_pool_ctr[2];
-    uint32_t   fri_gen;
-    uint32_t   fri_used;
-    FrinfoSlot fri[FRINFO_CACHE_SLOTS];
+struct SpiceNameCache {
+    PoolTableMeta frm_meta;
+    NameSlot      frm[NAME_CACHE_SLOTS];
+
+    PoolTableMeta fri_meta;
+    FrinfoSlot    fri[FRINFO_CACHE_SLOTS];
+
+    PoolTableMeta tk_meta;
+    TkframSlot    tk[TKFRAM_CACHE_SLOTS];
+
+    PoolTableMeta ckm_meta;
+    CkmetaSlot    ckm[CKMETA_CACHE_SLOTS];
+
+    PoolTableMeta zsc_meta;
+    ZzsclkSlot    zsc[ZZSCLK_CACHE_SLOTS];
 
     /* Body-name table (invalidated on POOL or ZZBODTRN subctr change) */
-    int      bod_pool_init;
-    integer  bod_pool_ctr[2];
-    int      bod_sub_init;
-    integer  bod_sub_ctr[2];
-    uint32_t bod_gen;
-    uint32_t bod_used;
-    NameSlot bod[NAME_CACHE_SLOTS];
+    PoolTableMeta bod_meta;
+    int           bod_sub_init;
+    integer       bod_sub_ctr[2];
+    NameSlot      bod[NAME_CACHE_SLOTS];
 };
 
 static inline SpiceNameCache *ensure_name_cache(SpiceContext *ctx) {
     if (!ctx->name_cache) {
         ctx->name_cache = (SpiceNameCache *)calloc(1, sizeof(SpiceNameCache));
-        if (!ctx->name_cache) abort();
-        ctx->name_cache->frm_gen = 1;
-        ctx->name_cache->fri_gen = 1;
-        ctx->name_cache->bod_gen = 1;
+        if (!ctx->name_cache) return NULL;
+        ctx->name_cache->frm_meta.gen = 1;
+        ctx->name_cache->fri_meta.gen = 1;
+        ctx->name_cache->tk_meta.gen = 1;
+        ctx->name_cache->ckm_meta.gen = 1;
+        ctx->name_cache->zsc_meta.gen = 1;
+        ctx->name_cache->bod_meta.gen = 1;
     }
     return ctx->name_cache;
 }
@@ -127,15 +172,6 @@ static inline int ftn_str_eq(const char *a, ftnlen la, const char *b, ftnlen lb)
     return 1;
 }
 
-static inline size_t trim_right_len(const char *s, ftnlen n) {
-    if (!s || n <= 0) return 0;
-    size_t len = (size_t)n;
-    while (len > 0 && s[len - 1] == ' ') {
-        len--;
-    }
-    return len;
-}
-
 static inline uint64_t fnv1a_bytes(const char *s, size_t len) {
     uint64_t h = 14695981039346656037ULL;
     for (size_t i = 0; i < len; i++) {
@@ -145,37 +181,28 @@ static inline uint64_t fnv1a_bytes(const char *s, size_t len) {
     return h ? h : 1ULL;
 }
 
-static inline void read_pool_state(const SpiceContext *ctx, int *init, integer ctr[2]) {
-    if (ctx->s_pool_0_ && !ctx->s_pool_0_->first) {
-        *init = 1;
-        ctr[0] = ctx->s_pool_0_->subctr[0];
-        ctr[1] = ctx->s_pool_0_->subctr[1];
-    } else {
-        *init = 0;
-        ctr[0] = 0;
-        ctr[1] = 0;
-    }
+static inline int pool_table_matches(const PoolTableMeta *m, int p_init, const integer p_ctr[2]) {
+    return p_init == m->pool_init &&
+           p_ctr[0] == m->pool_ctr[0] && p_ctr[1] == m->pool_ctr[1];
 }
 
-static inline void read_bod_state(const SpiceContext *ctx, int *init, integer ctr[2]) {
-    if (ctx->s_zzbodtrn_0_ && !ctx->s_zzbodtrn_0_->first && !ctx->s_zzbodtrn_0_->nodata) {
-        *init = 1;
-        ctr[0] = ctx->s_zzbodtrn_0_->subctr[0];
-        ctr[1] = ctx->s_zzbodtrn_0_->subctr[1];
-    } else {
-        *init = 0;
-        ctr[0] = 0;
-        ctr[1] = 0;
+static inline void pool_table_bump(PoolTableMeta *m, void *slots, size_t bytes) {
+    m->gen++;
+    if (m->gen == 0) {
+        memset(slots, 0, bytes);
+        m->gen = 1;
     }
+    m->used = 0;
 }
 
-static inline void bump_gen(NameSlot *slots, uint32_t *gen, uint32_t *used) {
-    (*gen)++;
-    if (*gen == 0) {
-        memset(slots, 0, NAME_CACHE_SLOTS * sizeof(NameSlot));
-        *gen = 1;
+static inline void pool_table_sync(PoolTableMeta *m, void *slots, size_t bytes,
+                                   uint32_t max_load, int p_init, const integer p_ctr[2]) {
+    if (!pool_table_matches(m, p_init, p_ctr) || m->used >= max_load) {
+        pool_table_bump(m, slots, bytes);
+        m->pool_init = p_init;
+        m->pool_ctr[0] = p_ctr[0];
+        m->pool_ctr[1] = p_ctr[1];
     }
-    *used = 0;
 }
 
 static inline int table_lookup(const NameSlot *slots, uint32_t gen,
@@ -196,13 +223,13 @@ static inline int table_lookup(const NameSlot *slots, uint32_t gen,
     return 0;
 }
 
-static inline void table_insert(NameSlot *slots, uint32_t *gen, uint32_t *used,
+static inline void table_insert(NameSlot *slots, PoolTableMeta *m,
                                 const char *key, size_t len, uint64_t h,
                                 integer code) {
-    if (*used >= NAME_CACHE_MAX_LOAD) {
-        bump_gen(slots, gen, used);
+    if (m->used >= NAME_CACHE_MAX_LOAD) {
+        pool_table_bump(m, slots, NAME_CACHE_SLOTS * sizeof(NameSlot));
     }
-    uint32_t g = *gen;
+    uint32_t g = m->gen;
     uint32_t idx = (uint32_t)(h & NAME_CACHE_MASK);
     for (uint32_t probe = 0; probe < NAME_CACHE_SLOTS; probe++) {
         NameSlot *sl = &slots[(idx + probe) & NAME_CACHE_MASK];
@@ -212,7 +239,7 @@ static inline void table_insert(NameSlot *slots, uint32_t *gen, uint32_t *used,
             sl->len = (uint16_t)len;
             sl->code = code;
             memcpy(sl->key, key, len);
-            (*used)++;
+            m->used++;
             return;
         }
         if (sl->hash == h && sl->len == (uint16_t)len &&
@@ -229,7 +256,7 @@ static inline void table_insert(NameSlot *slots, uint32_t *gen, uint32_t *used,
 
 static int frame_cache_lookup(SpiceContext *ctx, const char *frname, ftnlen frname_len,
                               integer *frcode, int *out_pool_init, integer out_pool_ctr[2]) {
-    size_t len = trim_right_len(frname, frname_len);
+    size_t len = sctx_ftn_trimmed_len(frname, frname_len);
     if (len == 0 || len > NAME_KEY_MAX) return 0;
 
     SpiceNameCache *c = ctx->name_cache;
@@ -237,14 +264,13 @@ static int frame_cache_lookup(SpiceContext *ctx, const char *frname, ftnlen frna
 
     int p_init;
     integer p_ctr[2];
-    read_pool_state(ctx, &p_init, p_ctr);
-    if (p_init != c->frm_pool_init ||
-        p_ctr[0] != c->frm_pool_ctr[0] || p_ctr[1] != c->frm_pool_ctr[1]) {
+    sctx_read_pool_state(ctx, &p_init, p_ctr);
+    if (!pool_table_matches(&c->frm_meta, p_init, p_ctr)) {
         return 0;
     }
 
     uint64_t h = fnv1a_bytes(frname, len);
-    if (table_lookup(c->frm, c->frm_gen, frname, len, h, frcode)) {
+    if (table_lookup(c->frm, c->frm_meta.gen, frname, len, h, frcode)) {
         if (out_pool_init) *out_pool_init = p_init;
         if (out_pool_ctr) {
             out_pool_ctr[0] = p_ctr[0];
@@ -258,23 +284,18 @@ static int frame_cache_lookup(SpiceContext *ctx, const char *frname, ftnlen frna
 static void frame_cache_store(SpiceContext *ctx, const char *frname, ftnlen frname_len,
                               integer frcode) {
     if (frcode == 0 || sctx_failed_(ctx)) return;
-    size_t len = trim_right_len(frname, frname_len);
+    size_t len = sctx_ftn_trimmed_len(frname, frname_len);
     if (len == 0 || len > NAME_KEY_MAX) return;
 
     SpiceNameCache *c = ensure_name_cache(ctx);
+    if (!c) return;
     int p_init;
     integer p_ctr[2];
-    read_pool_state(ctx, &p_init, p_ctr);
-    if (p_init != c->frm_pool_init ||
-        p_ctr[0] != c->frm_pool_ctr[0] || p_ctr[1] != c->frm_pool_ctr[1]) {
-        bump_gen(c->frm, &c->frm_gen, &c->frm_used);
-        c->frm_pool_init = p_init;
-        c->frm_pool_ctr[0] = p_ctr[0];
-        c->frm_pool_ctr[1] = p_ctr[1];
-    }
+    sctx_read_pool_state(ctx, &p_init, p_ctr);
+    pool_table_sync(&c->frm_meta, c->frm, sizeof(c->frm), NAME_CACHE_MAX_LOAD, p_init, p_ctr);
 
     uint64_t h = fnv1a_bytes(frname, len);
-    table_insert(c->frm, &c->frm_gen, &c->frm_used, frname, len, h, frcode);
+    table_insert(c->frm, &c->frm_meta, frname, len, h, frcode);
 }
 
 static SCTX_NOINLINE int zznamfrm_miss(SpiceContext *ctx, integer *usrctr,
@@ -338,7 +359,7 @@ int sctx_namfrm_(SpiceContext *ctx, char *frname, integer *frcode, ftnlen frname
 /* Frame-info cache: sctx_frinfo_                                            */
 /* ------------------------------------------------------------------------- */
 
-static inline uint32_t hash_frcode(integer code) {
+static inline uint32_t hash_i32(integer code) {
     uint32_t x = (uint32_t)code;
     x ^= x >> 16;
     x *= 0x7feb352du;
@@ -351,26 +372,16 @@ static SCTX_NOINLINE int frinfo_miss(SpiceContext *ctx, integer *frcode,
                                      integer *clssid, logical *found) {
     int rc = sctx_frinfo_uncached_(ctx, frcode, cent, frclss, clssid, found);
     if (*found && !sctx_failed_(ctx)) {
-        integer code = *frcode;
         SpiceNameCache *c = ensure_name_cache(ctx);
+        if (!c) return rc;
+        integer code = *frcode;
         int p_init = 0;
         integer p_ctr[2] = {0, 0};
-        read_pool_state(ctx, &p_init, p_ctr);
-        if (p_init != c->fri_pool_init ||
-            p_ctr[0] != c->fri_pool_ctr[0] || p_ctr[1] != c->fri_pool_ctr[1] ||
-            c->fri_used >= FRINFO_CACHE_MAX_LOAD) {
-            c->fri_gen++;
-            if (c->fri_gen == 0) {
-                memset(c->fri, 0, sizeof(c->fri));
-                c->fri_gen = 1;
-            }
-            c->fri_used = 0;
-            c->fri_pool_init = p_init;
-            c->fri_pool_ctr[0] = p_ctr[0];
-            c->fri_pool_ctr[1] = p_ctr[1];
-        }
-        uint32_t g = c->fri_gen;
-        uint32_t idx = hash_frcode(code) & FRINFO_CACHE_MASK;
+        sctx_read_pool_state(ctx, &p_init, p_ctr);
+        pool_table_sync(&c->fri_meta, c->fri, sizeof(c->fri),
+                        FRINFO_CACHE_MAX_LOAD, p_init, p_ctr);
+        uint32_t g = c->fri_meta.gen;
+        uint32_t idx = hash_i32(code) & FRINFO_CACHE_MASK;
         for (uint32_t probe = 0; probe < FRINFO_CACHE_SLOTS; probe++) {
             FrinfoSlot *sl = &c->fri[(idx + probe) & FRINFO_CACHE_MASK];
             if (sl->gen != g) {
@@ -379,7 +390,7 @@ static SCTX_NOINLINE int frinfo_miss(SpiceContext *ctx, integer *frcode,
                 sl->cent = *cent;
                 sl->frclss = *frclss;
                 sl->clssid = *clssid;
-                c->fri_used++;
+                c->fri_meta.used++;
                 break;
             }
             if (sl->frcode == code) {
@@ -407,23 +418,23 @@ int sctx_frinfo_(SpiceContext *ctx, integer *frcode, integer *cent, integer *frc
     }
 
     SpiceNameCache *c = ctx->name_cache;
-    int p_init = 0;
-    integer p_ctr[2] = {0, 0};
-    read_pool_state(ctx, &p_init, p_ctr);
-
-    if (c && p_init == c->fri_pool_init &&
-        p_ctr[0] == c->fri_pool_ctr[0] && p_ctr[1] == c->fri_pool_ctr[1]) {
-        uint32_t g = c->fri_gen;
-        uint32_t idx = hash_frcode(code) & FRINFO_CACHE_MASK;
-        for (uint32_t probe = 0; probe < FRINFO_CACHE_SLOTS; probe++) {
-            const FrinfoSlot *sl = &c->fri[(idx + probe) & FRINFO_CACHE_MASK];
-            if (sl->gen != g) break;
-            if (sl->frcode == code) {
-                *cent = sl->cent;
-                *frclss = sl->frclss;
-                *clssid = sl->clssid;
-                *found = TRUE_;
-                return 0;
+    if (c) {
+        int p_init = 0;
+        integer p_ctr[2] = {0, 0};
+        sctx_read_pool_state(ctx, &p_init, p_ctr);
+        if (pool_table_matches(&c->fri_meta, p_init, p_ctr)) {
+            uint32_t g = c->fri_meta.gen;
+            uint32_t idx = hash_i32(code) & FRINFO_CACHE_MASK;
+            for (uint32_t probe = 0; probe < FRINFO_CACHE_SLOTS; probe++) {
+                const FrinfoSlot *sl = &c->fri[(idx + probe) & FRINFO_CACHE_MASK];
+                if (sl->gen != g) break;
+                if (sl->frcode == code) {
+                    *cent = sl->cent;
+                    *frclss = sl->frclss;
+                    *clssid = sl->clssid;
+                    *found = TRUE_;
+                    return 0;
+                }
             }
         }
     }
@@ -432,12 +443,82 @@ int sctx_frinfo_(SpiceContext *ctx, integer *frcode, integer *cent, integer *frc
 }
 
 /* ------------------------------------------------------------------------- */
+/* TK frame cache: sctx_tkfram_                                              */
+/* ------------------------------------------------------------------------- */
+
+static SCTX_NOINLINE int tkfram_miss(SpiceContext *ctx, integer *frcode,
+                                     doublereal *rot, integer *frame,
+                                     logical *found) {
+    int rc = sctx_tkfram_uncached_(ctx, frcode, rot, frame, found);
+    if (*found && !sctx_failed_(ctx)) {
+        int p_init = 0;
+        integer p_ctr[2] = {0, 0};
+        sctx_read_pool_state(ctx, &p_init, p_ctr);
+        if (p_init) {
+            SpiceNameCache *c = ensure_name_cache(ctx);
+            if (!c) return rc;
+            integer code = *frcode;
+            pool_table_sync(&c->tk_meta, c->tk, sizeof(c->tk),
+                            TKFRAM_CACHE_MAX_LOAD, p_init, p_ctr);
+            uint32_t g = c->tk_meta.gen;
+            uint32_t idx = hash_i32(code) & TKFRAM_CACHE_MASK;
+            for (uint32_t probe = 0; probe < TKFRAM_CACHE_SLOTS; probe++) {
+                TkframSlot *sl = &c->tk[(idx + probe) & TKFRAM_CACHE_MASK];
+                if (sl->gen != g) {
+                    sl->gen = g;
+                    sl->frcode = code;
+                    sl->frame = *frame;
+                    memcpy(sl->rot, rot, 9 * sizeof(doublereal));
+                    c->tk_meta.used++;
+                    break;
+                }
+                if (sl->frcode == code) {
+                    sl->frame = *frame;
+                    memcpy(sl->rot, rot, 9 * sizeof(doublereal));
+                    break;
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+int sctx_tkfram_(SpiceContext *ctx, integer *frcode, doublereal *rot,
+                 integer *frame, logical *found) {
+    if (sctx_return_(ctx)) return 0;
+
+    SpiceNameCache *c = ctx->name_cache;
+    if (c) {
+        int p_init = 0;
+        integer p_ctr[2] = {0, 0};
+        sctx_read_pool_state(ctx, &p_init, p_ctr);
+        if (p_init && pool_table_matches(&c->tk_meta, p_init, p_ctr)) {
+            integer code = *frcode;
+            uint32_t g = c->tk_meta.gen;
+            uint32_t idx = hash_i32(code) & TKFRAM_CACHE_MASK;
+            for (uint32_t probe = 0; probe < TKFRAM_CACHE_SLOTS; probe++) {
+                const TkframSlot *sl = &c->tk[(idx + probe) & TKFRAM_CACHE_MASK];
+                if (sl->gen != g) break;
+                if (sl->frcode == code) {
+                    memcpy(rot, sl->rot, 9 * sizeof(doublereal));
+                    *frame = sl->frame;
+                    *found = TRUE_;
+                    return 0;
+                }
+            }
+        }
+    }
+
+    return tkfram_miss(ctx, frcode, rot, frame, found);
+}
+
+/* ------------------------------------------------------------------------- */
 /* Body-name cache: sctx_zzbods2c_ & sctx_bods2c_                            */
 /* ------------------------------------------------------------------------- */
 
 static int body_cache_lookup(SpiceContext *ctx, const char *name, ftnlen name_len,
                              integer *code, int *out_bod_init, integer out_bod_ctr[2]) {
-    size_t len = trim_right_len(name, name_len);
+    size_t len = sctx_ftn_trimmed_len(name, name_len);
     if (len == 0 || len > NAME_KEY_MAX) return 0;
 
     SpiceNameCache *c = ctx->name_cache;
@@ -445,20 +526,19 @@ static int body_cache_lookup(SpiceContext *ctx, const char *name, ftnlen name_le
 
     int p_init, b_init;
     integer p_ctr[2], b_ctr[2];
-    read_pool_state(ctx, &p_init, p_ctr);
-    read_bod_state(ctx, &b_init, b_ctr);
+    sctx_read_pool_state(ctx, &p_init, p_ctr);
+    sctx_read_bod_state(ctx, &b_init, b_ctr);
 
     /* Require ZZBODTRN to be initialized and neither POOL nor ZZBODTRN modified. */
     if (!b_init) return 0;
-    if (p_init != c->bod_pool_init ||
-        p_ctr[0] != c->bod_pool_ctr[0] || p_ctr[1] != c->bod_pool_ctr[1] ||
+    if (!pool_table_matches(&c->bod_meta, p_init, p_ctr) ||
         b_init != c->bod_sub_init ||
         b_ctr[0] != c->bod_sub_ctr[0] || b_ctr[1] != c->bod_sub_ctr[1]) {
         return 0;
     }
 
     uint64_t h = fnv1a_bytes(name, len);
-    if (table_lookup(c->bod, c->bod_gen, name, len, h, code)) {
+    if (table_lookup(c->bod, c->bod_meta.gen, name, len, h, code)) {
         if (out_bod_init) *out_bod_init = b_init;
         if (out_bod_ctr) {
             out_bod_ctr[0] = b_ctr[0];
@@ -472,31 +552,31 @@ static int body_cache_lookup(SpiceContext *ctx, const char *name, ftnlen name_le
 static void body_cache_store(SpiceContext *ctx, const char *name, ftnlen name_len,
                              integer code, logical found) {
     if (!found || sctx_failed_(ctx)) return;
-    size_t len = trim_right_len(name, name_len);
+    size_t len = sctx_ftn_trimmed_len(name, name_len);
     if (len == 0 || len > NAME_KEY_MAX) return;
 
     int p_init, b_init;
     integer p_ctr[2], b_ctr[2];
-    read_pool_state(ctx, &p_init, p_ctr);
-    read_bod_state(ctx, &b_init, b_ctr);
+    sctx_read_pool_state(ctx, &p_init, p_ctr);
+    sctx_read_bod_state(ctx, &b_init, b_ctr);
     if (!b_init) return;
 
     SpiceNameCache *c = ensure_name_cache(ctx);
-    if (p_init != c->bod_pool_init ||
-        p_ctr[0] != c->bod_pool_ctr[0] || p_ctr[1] != c->bod_pool_ctr[1] ||
+    if (!c) return;
+    if (!pool_table_matches(&c->bod_meta, p_init, p_ctr) ||
         b_init != c->bod_sub_init ||
         b_ctr[0] != c->bod_sub_ctr[0] || b_ctr[1] != c->bod_sub_ctr[1]) {
-        bump_gen(c->bod, &c->bod_gen, &c->bod_used);
-        c->bod_pool_init = p_init;
-        c->bod_pool_ctr[0] = p_ctr[0];
-        c->bod_pool_ctr[1] = p_ctr[1];
+        pool_table_bump(&c->bod_meta, c->bod, sizeof(c->bod));
+        c->bod_meta.pool_init = p_init;
+        c->bod_meta.pool_ctr[0] = p_ctr[0];
+        c->bod_meta.pool_ctr[1] = p_ctr[1];
         c->bod_sub_init = b_init;
         c->bod_sub_ctr[0] = b_ctr[0];
         c->bod_sub_ctr[1] = b_ctr[1];
     }
 
     uint64_t h = fnv1a_bytes(name, len);
-    table_insert(c->bod, &c->bod_gen, &c->bod_used, name, len, h, code);
+    table_insert(c->bod, &c->bod_meta, name, len, h, code);
 }
 
 static SCTX_NOINLINE int zzbods2c_miss(SpiceContext *ctx, integer *usrctr,
@@ -633,4 +713,145 @@ int sctx_zzprscor_(SpiceContext *ctx, char *abcorr, logical *attblk, ftnlen abco
     attblk[4] = xmt;
     attblk[5] = rel;
     return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* CK metadata & SCLK existence caches: sctx_ckmeta_ & sctx_zzsclk_          */
+/* ------------------------------------------------------------------------- */
+
+static inline int parse_ckmeta_kind(const char *meta, ftnlen len) {
+    if (len <= 0) return -1;
+    const char *p = meta;
+    size_t tlen = (size_t)len;
+    if (p[0] == ' ' || p[tlen - 1] == ' ') {
+        while (tlen > 0 && *p == ' ') { p++; tlen--; }
+        tlen = sctx_ftn_trimmed_len(p, (ftnlen)tlen);
+    }
+    if (tlen == 4 &&
+        ((unsigned char)p[0] | 0x20u) == 's' && ((unsigned char)p[1] | 0x20u) == 'c' &&
+        ((unsigned char)p[2] | 0x20u) == 'l' && ((unsigned char)p[3] | 0x20u) == 'k') {
+        return 0;
+    }
+    if (tlen == 3 &&
+        ((unsigned char)p[0] | 0x20u) == 's' && ((unsigned char)p[1] | 0x20u) == 'p' &&
+        ((unsigned char)p[2] | 0x20u) == 'k') {
+        return 1;
+    }
+    return -1;
+}
+
+static SCTX_NOINLINE int ckmeta_miss(SpiceContext *ctx, integer *ckid, char *meta,
+                                     integer *idcode, ftnlen meta_len, int kind) {
+    int rc = sctx_ckmeta_uncached_(ctx, ckid, meta, idcode, meta_len);
+    if (!sctx_failed_(ctx) && kind >= 0) {
+        int p_init = 0;
+        integer p_ctr[2] = {0, 0};
+        sctx_read_pool_state(ctx, &p_init, p_ctr);
+        if (p_init) {
+            SpiceNameCache *c = ensure_name_cache(ctx);
+            if (!c) return rc;
+            integer code = *ckid;
+            pool_table_sync(&c->ckm_meta, c->ckm, sizeof(c->ckm),
+                            CKMETA_CACHE_MAX_LOAD, p_init, p_ctr);
+            uint32_t g = c->ckm_meta.gen;
+            uint32_t idx = hash_i32(code) & CKMETA_CACHE_MASK;
+            for (uint32_t probe = 0; probe < CKMETA_CACHE_SLOTS; probe++) {
+                CkmetaSlot *sl = &c->ckm[(idx + probe) & CKMETA_CACHE_MASK];
+                if (sl->gen != g) {
+                    sl->gen = g;
+                    sl->ckid = code;
+                    sl->has_sclk = 0;
+                    sl->has_spk = 0;
+                    c->ckm_meta.used++;
+                }
+                if (sl->ckid == code) {
+                    if (kind == 0) { sl->has_sclk = 1; sl->sclk_id = *idcode; }
+                    else           { sl->has_spk  = 1; sl->spk_id  = *idcode; }
+                    break;
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+int sctx_ckmeta_(SpiceContext *ctx, integer *ckid, char *meta,
+                 integer *idcode, ftnlen meta_len) {
+    if (sctx_return_(ctx)) return 0;
+    int kind = parse_ckmeta_kind(meta, meta_len);
+    SpiceNameCache *c = ctx->name_cache;
+    if (c && kind >= 0 && !sctx_failed_(ctx)) {
+        int p_init = 0;
+        integer p_ctr[2] = {0, 0};
+        sctx_read_pool_state(ctx, &p_init, p_ctr);
+        if (p_init && pool_table_matches(&c->ckm_meta, p_init, p_ctr)) {
+            integer code = *ckid;
+            uint32_t g = c->ckm_meta.gen;
+            uint32_t idx = hash_i32(code) & CKMETA_CACHE_MASK;
+            for (uint32_t probe = 0; probe < CKMETA_CACHE_SLOTS; probe++) {
+                const CkmetaSlot *sl = &c->ckm[(idx + probe) & CKMETA_CACHE_MASK];
+                if (sl->gen != g) break;
+                if (sl->ckid == code) {
+                    if (kind == 0 && sl->has_sclk) { *idcode = sl->sclk_id; return 0; }
+                    if (kind == 1 && sl->has_spk)  { *idcode = sl->spk_id;  return 0; }
+                    break;
+                }
+            }
+        }
+    }
+    return ckmeta_miss(ctx, ckid, meta, idcode, meta_len, kind);
+}
+
+static SCTX_NOINLINE logical zzsclk_miss(SpiceContext *ctx, integer *ckid, integer *sclkid) {
+    logical ok = sctx_zzsclk_uncached_(ctx, ckid, sclkid);
+    if (!sctx_failed_(ctx) && *sclkid != INT32_MIN) {
+        int p_init = 0;
+        integer p_ctr[2] = {0, 0};
+        sctx_read_pool_state(ctx, &p_init, p_ctr);
+        if (p_init) {
+            SpiceNameCache *c = ensure_name_cache(ctx);
+            if (!c) return ok;
+            integer code = *sclkid;
+            pool_table_sync(&c->zsc_meta, c->zsc, sizeof(c->zsc),
+                            ZZSCLK_CACHE_MAX_LOAD, p_init, p_ctr);
+            uint32_t g = c->zsc_meta.gen;
+            uint32_t idx = hash_i32(code) & ZZSCLK_CACHE_MASK;
+            for (uint32_t probe = 0; probe < ZZSCLK_CACHE_SLOTS; probe++) {
+                ZzsclkSlot *sl = &c->zsc[(idx + probe) & ZZSCLK_CACHE_MASK];
+                if (sl->gen != g) {
+                    sl->gen = g;
+                    sl->sclkid = code;
+                    sl->ok = ok;
+                    c->zsc_meta.used++;
+                    break;
+                }
+                if (sl->sclkid == code) {
+                    sl->ok = ok;
+                    break;
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+logical sctx_zzsclk_(SpiceContext *ctx, integer *ckid, integer *sclkid) {
+    if (sctx_return_(ctx)) return FALSE_;
+    SpiceNameCache *c = ctx->name_cache;
+    if (c && *sclkid != INT32_MIN && !sctx_failed_(ctx)) {
+        int p_init = 0;
+        integer p_ctr[2] = {0, 0};
+        sctx_read_pool_state(ctx, &p_init, p_ctr);
+        if (p_init && pool_table_matches(&c->zsc_meta, p_init, p_ctr)) {
+            integer code = *sclkid;
+            uint32_t g = c->zsc_meta.gen;
+            uint32_t idx = hash_i32(code) & ZZSCLK_CACHE_MASK;
+            for (uint32_t probe = 0; probe < ZZSCLK_CACHE_SLOTS; probe++) {
+                const ZzsclkSlot *sl = &c->zsc[(idx + probe) & ZZSCLK_CACHE_MASK];
+                if (sl->gen != g) break;
+                if (sl->sclkid == code) return sl->ok;
+            }
+        }
+    }
+    return zzsclk_miss(ctx, ckid, sclkid);
 }

@@ -1202,6 +1202,260 @@ static void run_regressions(const char *tmp, int pid, const char *lsk, const cha
         spice_frinfo(ctx, 1990001, &fcent, &fclss, &fclssid, &ffound);
         CHECK(!spice_failed(ctx) && ffound && fcent == 399 && fclss == 4);
 
+        /* tkfram_ cache hit and invalidation on kernel-pool redefinition */
+        {
+            const char tk_rel[1][32] = {"J2000"};
+            const char tk_spec[1][32] = {"ANGLES"};
+            const char tk_units[1][32] = {"DEGREES"};
+            SpiceInt tk_axes[3] = {3, 2, 1};
+            SpiceDouble tk_ang1[3] = {0.0, 0.0, 180.0};
+            SpiceDouble tk_ang2[3] = {0.0, 0.0, 90.0};
+            SpiceInt tk_id = 1990001;
+            spice_pipool(ctx, "FRAME_TEST_FRINFO_FRAME", 1, &tk_id);
+            spice_pcpool(ctx, "TKFRAME_1990001_RELATIVE", 1, 32, tk_rel);
+            spice_pcpool(ctx, "TKFRAME_1990001_SPEC", 1, 32, tk_spec);
+            spice_pcpool(ctx, "TKFRAME_1990001_UNITS", 1, 32, tk_units);
+            spice_pipool(ctx, "TKFRAME_1990001_AXES", 3, tk_axes);
+            spice_pdpool(ctx, "TKFRAME_1990001_ANGLES", 3, tk_ang1);
+            CHECK(!spice_failed(ctx));
+
+            SpiceDouble m1[3][3], m2[3][3], m3[3][3];
+            spice_pxform(ctx, "TEST_FRINFO_FRAME", "J2000", test_et, m1);
+            CHECK(!spice_failed(ctx));
+            CHECK(fabs(m1[0][0] - 1.0) < 1e-14 && fabs(m1[1][1] + 1.0) < 1e-14 && fabs(m1[2][2] + 1.0) < 1e-14);
+            /* Second call hits tkfram_ cache */
+            spice_pxform(ctx, "TEST_FRINFO_FRAME", "J2000", test_et + 100.0, m2);
+            CHECK(!spice_failed(ctx));
+            CHECK(memcmp(m1, m2, sizeof(m1)) == 0);
+            /* Update angle in pool -> tkfram_ cache must invalidate */
+            spice_pdpool(ctx, "TKFRAME_1990001_ANGLES", 3, tk_ang2);
+            CHECK(!spice_failed(ctx));
+            spice_pxform(ctx, "TEST_FRINFO_FRAME", "J2000", test_et, m3);
+            CHECK(!spice_failed(ctx));
+            CHECK(fabs(m3[0][0] - 1.0) < 1e-14 && fabs(m3[1][1]) < 1e-14 && fabs(fabs(m3[1][2]) - 1.0) < 1e-14);
+        }
+
+        /* Constant/frozen dynamic frame + fixed-pole text-PCK Z-axis memoization & invalidation */
+        {
+            const char *pck_dyn_lines[] = {
+                "FRAME_SYNTH_FIXED_PCK       = 1990010",
+                "FRAME_1990010_NAME          = 'SYNTH_FIXED_PCK'",
+                "FRAME_1990010_CLASS         = 2",
+                "FRAME_1990010_CLASS_ID      = 1990010",
+                "FRAME_1990010_CENTER        = 10",
+                "BODY1990010_POLE_RA         = ( 286.13 0.0 0.0 )",
+                "BODY1990010_POLE_DEC        = (  63.87 0.0 0.0 )",
+                "BODY1990010_PM              = (  84.176 14.18440 0.0 )",
+                "FRAME_SYNTH_CONST_DYN       = 1990011",
+                "FRAME_1990011_NAME          = 'SYNTH_CONST_DYN'",
+                "FRAME_1990011_CLASS         = 5",
+                "FRAME_1990011_CLASS_ID      = 1990011",
+                "FRAME_1990011_CENTER        = 10",
+                "FRAME_1990011_RELATIVE      = 'J2000'",
+                "FRAME_1990011_DEF_STYLE     = 'PARAMETERIZED'",
+                "FRAME_1990011_FAMILY        = 'TWO-VECTOR'",
+                "FRAME_1990011_PRI_AXIS      = 'Z'",
+                "FRAME_1990011_PRI_VECTOR_DEF= 'CONSTANT'",
+                "FRAME_1990011_PRI_FRAME     = 'SYNTH_FIXED_PCK'",
+                "FRAME_1990011_PRI_SPEC      = 'RECTANGULAR'",
+                "FRAME_1990011_PRI_VECTOR    = ( 0, 0, 1 )",
+                "FRAME_1990011_SEC_AXIS      = 'Y'",
+                "FRAME_1990011_SEC_VECTOR_DEF= 'CONSTANT'",
+                "FRAME_1990011_SEC_FRAME     = 'ECLIPJ2000'",
+                "FRAME_1990011_SEC_SPEC      = 'RECTANGULAR'",
+                "FRAME_1990011_SEC_VECTOR    = ( 0, 0, 1 )",
+                "FRAME_SYNTH_VEL_DYN         = 1990012",
+                "FRAME_1990012_NAME          = 'SYNTH_VEL_DYN'",
+                "FRAME_1990012_CLASS         = 5",
+                "FRAME_1990012_CLASS_ID      = 1990012",
+                "FRAME_1990012_CENTER        = 399",
+                "FRAME_1990012_RELATIVE      = 'J2000'",
+                "FRAME_1990012_DEF_STYLE     = 'PARAMETERIZED'",
+                "FRAME_1990012_FAMILY        = 'TWO-VECTOR'",
+                "FRAME_1990012_PRI_AXIS      = 'X'",
+                "FRAME_1990012_PRI_VECTOR_DEF= 'OBSERVER_TARGET_POSITION'",
+                "FRAME_1990012_PRI_OBSERVER  = 10",
+                "FRAME_1990012_PRI_TARGET    = 399",
+                "FRAME_1990012_PRI_ABCORR    = 'NONE'",
+                "FRAME_1990012_SEC_AXIS      = 'Y'",
+                "FRAME_1990012_SEC_VECTOR_DEF= 'OBSERVER_TARGET_VELOCITY'",
+                "FRAME_1990012_SEC_OBSERVER  = 10",
+                "FRAME_1990012_SEC_TARGET    = 399",
+                "FRAME_1990012_SEC_ABCORR    = 'NONE'",
+                "FRAME_1990012_SEC_FRAME     = 'J2000'",
+            };
+            char kbuf[45][80];
+            memset(kbuf, ' ', sizeof(kbuf));
+            for (int li = 0; li < 45; li++) {
+                size_t len = strlen(pck_dyn_lines[li]);
+                memcpy(kbuf[li], pck_dyn_lines[li], len);
+                kbuf[li][len] = '\0';
+            }
+            spice_lmpool(ctx, kbuf, 80, 45);
+            CHECK(!spice_failed(ctx));
+
+            SpiceDouble c1[3][3], c2[3][3], c3[3][3];
+            SpiceDouble sx1[6][6], sx2[6][6];
+            spice_pxform(ctx, "J2000", "SYNTH_CONST_DYN", test_et, c1);
+            spice_pxform(ctx, "J2000", "SYNTH_CONST_DYN", test_et + 86400.0, c2);
+            spice_sxform(ctx, "J2000", "SYNTH_CONST_DYN", test_et, sx1);
+            spice_sxform(ctx, "J2000", "SYNTH_CONST_DYN", test_et + 86400.0, sx2);
+            CHECK(!spice_failed(ctx));
+            CHECK(memcmp(c1, c2, sizeof(c1)) == 0);
+            CHECK(memcmp(sx1, sx2, sizeof(sx1)) == 0);
+
+            /* Mutate PCK pole RA -> constant frame cache must invalidate */
+            SpiceDouble new_ra[3] = {200.0, 0.0, 0.0};
+            spice_pdpool(ctx, "BODY1990010_POLE_RA", 3, new_ra);
+            CHECK(!spice_failed(ctx));
+            spice_pxform(ctx, "J2000", "SYNTH_CONST_DYN", test_et, c3);
+            CHECK(!spice_failed(ctx));
+            CHECK(fabs(c3[2][0] - c1[2][0]) > 0.1);
+
+            /* Velocity dynamic frame: both pxform and sxform succeed across epochs */
+            SpiceDouble vm1[3][3], vm2[3][3], vsx[6][6];
+            spice_pxform(ctx, "J2000", "SYNTH_VEL_DYN", test_et, vm1);
+            spice_pxform(ctx, "J2000", "SYNTH_VEL_DYN", test_et + 86400.0, vm2);
+            spice_sxform(ctx, "J2000", "SYNTH_VEL_DYN", test_et, vsx);
+            CHECK(!spice_failed(ctx));
+            /* Rotating orbital frame changes orientation over 1 day */
+            CHECK(fabs(vm1[0][0] - vm2[0][0]) + fabs(vm1[0][1] - vm2[0][1]) > 1e-3);
+            /* Top-left 3x3 of sxform matches pxform */
+            for (int r = 0; r < 3; r++) {
+                for (int col = 0; col < 3; col++) {
+                    CHECK(fabs(vsx[r][col] - vm1[r][col]) < 1e-14);
+                }
+            }
+
+            /* Non-finite ET must not hit cached non-frozen constant matrix */
+            {
+                SpiceDouble nan_m[3][3], nan_sx[6][6];
+                memset(nan_m, 0, sizeof(nan_m));
+                memset(nan_sx, 0, sizeof(nan_sx));
+                spice_pxform(ctx, "J2000", "SYNTH_CONST_DYN", (SpiceDouble)NAN, nan_m);
+                if (spice_failed(ctx)) {
+                    spice_reset(ctx);
+                } else {
+                    CHECK(!isfinite(nan_m[0][0]));
+                }
+                spice_sxform(ctx, "J2000", "SYNTH_CONST_DYN", (SpiceDouble)NAN, nan_sx);
+                if (spice_failed(ctx)) {
+                    spice_reset(ctx);
+                } else {
+                    CHECK(!isfinite(nan_sx[0][0]));
+                }
+            }
+
+            /* Identical primary/secondary axes must fail cleanly via twovec/zztwovxf */
+            {
+                const char *bad_axis_lines[] = {
+                    "FRAME_SYNTH_BADAXIS_DYN       = 1990013",
+                    "FRAME_1990013_NAME            = 'SYNTH_BADAXIS_DYN'",
+                    "FRAME_1990013_CLASS           = 5",
+                    "FRAME_1990013_CLASS_ID        = 1990013",
+                    "FRAME_1990013_CENTER          = 10",
+                    "FRAME_1990013_RELATIVE        = 'J2000'",
+                    "FRAME_1990013_DEF_STYLE       = 'PARAMETERIZED'",
+                    "FRAME_1990013_FAMILY          = 'TWO-VECTOR'",
+                    "FRAME_1990013_PRI_AXIS        = 'X'",
+                    "FRAME_1990013_PRI_VECTOR_DEF  = 'CONSTANT'",
+                    "FRAME_1990013_PRI_FRAME       = 'J2000'",
+                    "FRAME_1990013_PRI_SPEC        = 'RECTANGULAR'",
+                    "FRAME_1990013_PRI_VECTOR      = ( 1, 0, 0 )",
+                    "FRAME_1990013_SEC_AXIS        = 'X'",
+                    "FRAME_1990013_SEC_VECTOR_DEF  = 'CONSTANT'",
+                    "FRAME_1990013_SEC_FRAME       = 'J2000'",
+                    "FRAME_1990013_SEC_SPEC        = 'RECTANGULAR'",
+                    "FRAME_1990013_SEC_VECTOR      = ( 0, 1, 0 )",
+                };
+                char bbuf[18][80];
+                memset(bbuf, ' ', sizeof(bbuf));
+                for (int li = 0; li < 18; li++) {
+                    size_t len = strlen(bad_axis_lines[li]);
+                    memcpy(bbuf[li], bad_axis_lines[li], len);
+                    bbuf[li][len] = '\0';
+                }
+                spice_lmpool(ctx, bbuf, 80, 18);
+                CHECK(!spice_failed(ctx));
+
+                SpiceDouble bm[3][3], bsx[6][6];
+                char smsg[64];
+                spice_pxform(ctx, "J2000", "SYNTH_BADAXIS_DYN", test_et, bm);
+                CHECK(spice_failed(ctx));
+                spice_getmsg(ctx, "SHORT", sizeof(smsg), smsg);
+                CHECK(strcmp(smsg, "SPICE(UNDEFINEDFRAME)") == 0);
+                spice_reset(ctx);
+
+                spice_sxform(ctx, "J2000", "SYNTH_BADAXIS_DYN", test_et, bsx);
+                CHECK(spice_failed(ctx));
+                spice_getmsg(ctx, "SHORT", sizeof(smsg), smsg);
+                CHECK(strcmp(smsg, "SPICE(UNDEFINEDFRAME)") == 0);
+                spice_reset(ctx);
+            }
+
+            /* Nested class-5 constant-vector cache must be bit-for-bit identical
+             * regardless of whether pxform or sxform warms the cache first. */
+            {
+                const char *nested_lines[] = {
+                    "FRAME_SYNTH_NESTED_DYN        = 1990014",
+                    "FRAME_1990014_NAME            = 'SYNTH_NESTED_DYN'",
+                    "FRAME_1990014_CLASS           = 5",
+                    "FRAME_1990014_CLASS_ID        = 1990014",
+                    "FRAME_1990014_CENTER          = 10",
+                    "FRAME_1990014_RELATIVE        = 'J2000'",
+                    "FRAME_1990014_DEF_STYLE       = 'PARAMETERIZED'",
+                    "FRAME_1990014_FAMILY          = 'TWO-VECTOR'",
+                    "FRAME_1990014_PRI_AXIS        = 'X'",
+                    "FRAME_1990014_PRI_VECTOR_DEF  = 'OBSERVER_TARGET_POSITION'",
+                    "FRAME_1990014_PRI_OBSERVER    = 10",
+                    "FRAME_1990014_PRI_TARGET      = 399",
+                    "FRAME_1990014_PRI_ABCORR      = 'NONE'",
+                    "FRAME_1990014_SEC_AXIS        = 'Z'",
+                    "FRAME_1990014_SEC_VECTOR_DEF  = 'CONSTANT'",
+                    "FRAME_1990014_SEC_FRAME       = 'SYNTH_CONST_DYN'",
+                    "FRAME_1990014_SEC_SPEC        = 'RECTANGULAR'",
+                    "FRAME_1990014_SEC_VECTOR      = ( 0.3, -0.4, 0.8 )",
+                };
+                char nbuf[18][80];
+                memset(nbuf, ' ', sizeof(nbuf));
+                for (int li = 0; li < 18; li++) {
+                    size_t len = strlen(nested_lines[li]);
+                    memcpy(nbuf[li], nested_lines[li], len);
+                    nbuf[li][len] = '\0';
+                }
+                spice_lmpool(ctx, nbuf, 80, 18);
+                CHECK(!spice_failed(ctx));
+
+                SpiceContext *ca = spice_ctx_clone(ctx);
+                SpiceContext *cb = spice_ctx_clone(ctx);
+                CHECK(ca != NULL && cb != NULL);
+
+                SpiceDouble px_a[3][3], px_b[3][3];
+                SpiceDouble sx_a[6][6], sx_b[6][6];
+                /* Context A: warm via pxform first, then sxform */
+                spice_pxform(ca, "J2000", "SYNTH_NESTED_DYN", test_et, px_a);
+                spice_sxform(ca, "J2000", "SYNTH_NESTED_DYN", test_et, sx_a);
+                /* Context B: warm via sxform first, then pxform */
+                spice_sxform(cb, "J2000", "SYNTH_NESTED_DYN", test_et, sx_b);
+                spice_pxform(cb, "J2000", "SYNTH_NESTED_DYN", test_et, px_b);
+                CHECK(!spice_failed(ca) && !spice_failed(cb));
+                CHECK(memcmp(px_a, px_b, sizeof(px_a)) == 0);
+                CHECK(memcmp(sx_a, sx_b, sizeof(sx_a)) == 0);
+
+                /* Second epoch (cached hit on both paths) must also match bit-for-bit */
+                spice_pxform(ca, "J2000", "SYNTH_NESTED_DYN", test_et + 7200.0, px_a);
+                spice_sxform(ca, "J2000", "SYNTH_NESTED_DYN", test_et + 7200.0, sx_a);
+                spice_sxform(cb, "J2000", "SYNTH_NESTED_DYN", test_et + 7200.0, sx_b);
+                spice_pxform(cb, "J2000", "SYNTH_NESTED_DYN", test_et + 7200.0, px_b);
+                CHECK(!spice_failed(ca) && !spice_failed(cb));
+                CHECK(memcmp(px_a, px_b, sizeof(px_a)) == 0);
+                CHECK(memcmp(sx_a, sx_b, sizeof(sx_a)) == 0);
+
+                spice_ctx_free(ca);
+                spice_ctx_free(cb);
+            }
+        }
+
         /* Multi-handle RO-DAF cache lookup and unpin regression */
         {
             char spk2[512];
