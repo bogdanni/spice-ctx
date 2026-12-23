@@ -19,6 +19,9 @@
 #include <time.h>
 
 #ifdef _WIN32
+#define lock_stream(fp)   _lock_file(fp)
+#define unlock_stream(fp) _unlock_file(fp)
+#define read_char(fp)     _fgetc_nolock(fp)
 static inline int     fseek64(FILE *fp, int64_t off, int whence) { return _fseeki64(fp, off, whence); }
 static inline int64_t ftell64(FILE *fp)                          { return _ftelli64(fp); }
 static inline char   *dup_cstr(const char *s)                    { return _strdup(s); }
@@ -29,6 +32,9 @@ static FILE *wide_fopen(const char *path, const wchar_t *mode) {
 #define path_fopen(path, mode) wide_fopen(path, L##mode)
 #else
 #define path_fopen fopen
+#define lock_stream(fp)   flockfile(fp)
+#define unlock_stream(fp) funlockfile(fp)
+#define read_char(fp)     getc_unlocked(fp)
 static inline int     fseek64(FILE *fp, int64_t off, int whence) { return fseeko(fp, (off_t)off, whence); }
 static inline int64_t ftell64(FILE *fp)                          { return (int64_t)ftello(fp); }
 static inline char   *dup_cstr(const char *s)                    { return strdup(s); }
@@ -384,7 +390,7 @@ void f2c_rt_destroy(F2cRuntime *rt) {
  * Pure stateless f2c builtins (exact stock libf2c math semantics)
  * ------------------------------------------------------------------------- */
 
-int s_copy(char *a, char *b, ftnlen la, ftnlen lb) {
+int sctx_f2c_s_copy_rt(char *a, char *b, ftnlen la, ftnlen lb) {
     if (la <= 0) return 0;
     ftnlen copy_len = la < lb ? la : lb;
     if (copy_len < 0) copy_len = 0;
@@ -397,7 +403,7 @@ int s_copy(char *a, char *b, ftnlen la, ftnlen lb) {
     return 0;
 }
 
-integer s_cmp(char *a0, char *b0, ftnlen la, ftnlen lb) {
+integer sctx_f2c_s_cmp_rt(const char *a0, const char *b0, ftnlen la, ftnlen lb) {
     const unsigned char *a = (const unsigned char *)a0;
     const unsigned char *b = (const unsigned char *)b0;
     if (la < 0) la = 0;
@@ -1035,26 +1041,31 @@ integer e_wdue(SpiceContext *ctx) {
 /* --- Sequential formatted I/O (text kernels: .tls, .tpc, .tf, .tsc, .tm) --- */
 
 /* Unified LF / CRLF / lone-CR line reader for FILE*.
- * Always consumes through the end-of-line marker even if a line exceeds `cap`. */
+ * Always consumes through the end-of-line marker even if a line exceeds `cap`.
+ * Locks the stream once per line rather than once per byte. */
 static int read_next_line(F2cUnit *u, char *buf, size_t cap, size_t *out_len) {
     if (!u->fp) return 110;
-    int ch = fgetc(u->fp);
+    lock_stream(u->fp);
+    int ch = read_char(u->fp);
     if (ch == EOF) {
-        return feof(u->fp) ? -1 : (errno ? errno : 110);
+        int rc = feof(u->fp) ? -1 : (errno ? errno : 110);
+        unlock_stream(u->fp);
+        return rc;
     }
     size_t n = 0;
     while (ch != EOF) {
         if (ch == '\n') break;
         if (ch == '\r') {
-            int nxt = fgetc(u->fp);
+            int nxt = read_char(u->fp);
             if (nxt != '\n' && nxt != EOF) {
                 ungetc(nxt, u->fp);
             }
             break;
         }
         if (n + 1 < cap) buf[n++] = (char)ch;
-        ch = fgetc(u->fp);
+        ch = read_char(u->fp);
     }
+    unlock_stream(u->fp);
     buf[n] = '\0';
     *out_len = n;
     return 0;

@@ -43,6 +43,8 @@ INTERCEPTED_DEFS = {
     "zzprscor_": "zzprscor_uncached_",
     "zzpctrck_": "zzpctrck_uncached_",
     "dafgda_":   "dafgda_uncached_",
+    "spksfs_":   "spksfs_uncached_",
+    "spkpvn_":   "spkpvn_uncached_",
     "spkr02_":   "spkr02_uncached_",
     "spkr03_":   "spkr03_uncached_",
     "spkr09_":   "spkr09_uncached_",

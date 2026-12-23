@@ -34,6 +34,21 @@ void sctx_signal_error(SpiceContext *ctx, const char *caller,
     sctx_chkout_(ctx, (char *)caller, (ftnlen)strlen(caller));
 }
 
+/* Test 64 bytes per branch so the scan of large, mostly untouched arrays vectorizes. */
+static int all_zero(const unsigned char *p, size_t n) {
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        uint64_t w[8], any = 0;
+        memcpy(w, p + i, sizeof(w));
+        for (int k = 0; k < 8; k++) any |= w[k];
+        if (any) return 0;
+    }
+    for (; i < n; i++) {
+        if (p[i]) return 0;
+    }
+    return 1;
+}
+
 /* Copy a lazily allocated SPICELIB state struct while skipping all-zero OS pages
  * so untouched tail pages (e.g. 22 MB POOL arrays) remain demand-zero in the OS. */
 static void *clone_slot_sparse(const void *src, size_t size) {
@@ -44,19 +59,7 @@ static void *clone_slot_sparse(const void *src, size_t size) {
     const size_t page = os_page_size();
     for (size_t off = 0; off < size; off += page) {
         size_t chunk = (size - off < page) ? (size - off) : page;
-        size_t i = 0;
-        int nonzero = 0;
-        for (; i + sizeof(uint64_t) <= chunk; i += sizeof(uint64_t)) {
-            uint64_t w;
-            memcpy(&w, s + off + i, sizeof(w));
-            if (w != 0) { nonzero = 1; break; }
-        }
-        if (!nonzero) {
-            for (; i < chunk; i++) {
-                if (s[off + i] != 0) { nonzero = 1; break; }
-            }
-        }
-        if (nonzero) {
+        if (!all_zero(s + off, chunk)) {
             memcpy(dst + off, s + off, chunk);
         }
     }
@@ -236,6 +239,7 @@ int sctx_zzddhcls_(SpiceContext *ctx, integer *handle, char *arch, logical *kill
     int rc = sctx_zzddhcls_uncached_(ctx, handle, arch, kill, arch_len);
     if (!was_return && h != 0 && (was_failed || !sctx_failed_(ctx))) {
         f2c_rt_unpin_handle(&ctx->f2c, h);
+        sctx_spk_state_clear(ctx);
         if (ctx->ckr03_hint.hand == h)  ctx->ckr03_hint.hand = 0;
         if (ctx->spkr09_hint.hand == h) ctx->spkr09_hint.hand = 0;
         if (ctx->spkr19_hint.hand == h) ctx->spkr19_hint.hand = 0;

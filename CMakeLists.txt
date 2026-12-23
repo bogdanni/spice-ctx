@@ -260,6 +260,7 @@ set(RUNTIME_SOURCES
     runtime/mmap_cache.c
     runtime/f2c_rt.c
     runtime/daf_readers.c
+    runtime/spk_cache.c
     runtime/dynframe_cache.c
     runtime/name_cache.c
     runtime/time_cache.c
@@ -409,6 +410,9 @@ if(SPICE_CTX_BUILD_TESTS)
         elseif(CMAKE_C_COMPILER_ID STREQUAL "GNU")
             target_link_options(test_concurrency PRIVATE -fno-strict-aliasing -ffp-contract=off)
         endif()
+    endif()
+    if(SPICE_CTX_ASAN)
+        target_compile_definitions(test_concurrency PRIVATE SPICE_CTX_TEST_ASAN)
     endif()
     add_test(NAME test_concurrency COMMAND test_concurrency)
 

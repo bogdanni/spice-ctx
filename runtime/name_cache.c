@@ -151,10 +151,38 @@ static inline int all_spaces(const char *s, ftnlen len) {
     return 1;
 }
 
+#if !defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define SCTX_LITTLE_ENDIAN 1
+/* Load n (1..7) bytes blank-padded to 8. Assembled in a register: writing a small
+ * buffer and reloading it as one word would stall on store forwarding. */
+static inline uint64_t load_padded8(const char *s, ftnlen n) {
+    uint64_t v;
+    if (n >= 4) {
+        uint32_t lo, hi;
+        memcpy(&lo, s, 4);
+        memcpy(&hi, s + n - 4, 4);
+        v = (uint64_t)lo | ((uint64_t)hi << (8 * (n - 4)));
+    } else if (n >= 2) {
+        uint16_t lo, hi;
+        memcpy(&lo, s, 2);
+        memcpy(&hi, s + n - 2, 2);
+        v = (uint64_t)lo | ((uint64_t)hi << (8 * (n - 2)));
+    } else {
+        v = (unsigned char)s[0];
+    }
+    return v | (0x2020202020202020ULL << (8 * n));
+}
+#endif
+
+/* Fortran equality: the shorter string compares as if blank-padded. */
 static inline int ftn_str_eq(const char *a, ftnlen la, const char *b, ftnlen lb) {
     if (la < 0) la = 0;
     if (lb < 0) lb = 0;
-    ftnlen n = la < lb ? la : lb;
+    if (la < lb) {
+        const char *s = a; a = b; b = s;
+        ftnlen l = la; la = lb; lb = l;
+    }
+    ftnlen n = lb;
     ftnlen i = 0;
     while (i + 8 <= n) {
         uint64_t wa, wb;
@@ -163,13 +191,18 @@ static inline int ftn_str_eq(const char *a, ftnlen la, const char *b, ftnlen lb)
         if (wa != wb) return 0;
         i += 8;
     }
+#ifdef SCTX_LITTLE_ENDIAN
+    if (i < n && i + 8 <= la) {
+        uint64_t wa;
+        memcpy(&wa, a + i, 8);
+        return wa == load_padded8(b + i, n - i) && all_spaces(a + i + 8, la - i - 8);
+    }
+#endif
     while (i < n) {
         if (a[i] != b[i]) return 0;
         i++;
     }
-    if (la > n) return all_spaces(a + n, la - n);
-    if (lb > n) return all_spaces(b + n, lb - n);
-    return 1;
+    return all_spaces(a + n, la - n);
 }
 
 static inline uint64_t fnv1a_bytes(const char *s, size_t len) {

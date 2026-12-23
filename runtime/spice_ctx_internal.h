@@ -28,6 +28,18 @@ typedef struct {
     integer l_idx;
 } SpiceDafHint;
 
+/* One SPKPVN result, identified by file, segment, and exact epoch bits. */
+#define SPK_STATE_BITS  5
+#define SPK_STATE_SLOTS (1u << SPK_STATE_BITS)
+typedef struct {
+    uint64_t   et_bits;
+    integer    handle; /* 0 = empty */
+    integer    begin;
+    integer    end;
+    integer    type;
+    doublereal state[6];
+} SpiceSpkState;
+
 struct SpiceContext {
     /* Hottest per-call fields packed at the front of SpiceContext for locality: */
     logical err_return;       /* (err_failed && err_action == 3) */
@@ -44,6 +56,7 @@ struct SpiceContext {
     int gf_cb_depth;
     int gf_search_cb_base;
     int in_errdev_io;
+    SpiceSpkState spk_state[SPK_STATE_SLOTS];
     /* Less frequently accessed metadata and hoisted wrapper buffers: */
     uint64_t gf_sigint_ack;
     SpiceGfFuncs gf_funcs;
@@ -61,6 +74,7 @@ struct SpiceContext {
 };
 
 int sctx_trcoff_(SpiceContext *ctx);
+void sctx_spk_state_clear(SpiceContext *ctx);
 int sctx_gf_sigint_acquire(void);
 int sctx_gf_sigint_release(void);
 uint64_t sctx_gf_sigint_gen(void);

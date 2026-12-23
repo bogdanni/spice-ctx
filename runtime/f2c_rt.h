@@ -281,8 +281,8 @@ const SpiceMmapEntry *f2c_rt_lookup_ro_daf(F2cRuntime *rt, int handle);
 #define exit_           sctx_f2c_exit_
 
 /* Pure stateless f2c builtins */
-int        s_copy(char *a, char *b, ftnlen la, ftnlen lb);
-integer    s_cmp(char *a0, char *b0, ftnlen la, ftnlen lb);
+int        sctx_f2c_s_copy_rt(char *a, char *b, ftnlen la, ftnlen lb);
+integer    sctx_f2c_s_cmp_rt(const char *a0, const char *b0, ftnlen la, ftnlen lb);
 int        s_cat(char *lp, char **rpp, integer *rnp, integer *np, ftnlen ll);
 integer    i_len(char *s, ftnlen n);
 integer    i_indx(char *a, char *b, ftnlen la, ftnlen lb);
@@ -298,6 +298,27 @@ logical    l_lt(char *a, char *b, ftnlen la, ftnlen lb);
 logical    l_le(char *a, char *b, ftnlen la, ftnlen lb);
 logical    l_gt(char *a, char *b, ftnlen la, ftnlen lb);
 logical    l_ge(char *a, char *b, ftnlen la, ftnlen lb);
+
+/* Most translated call sites pass literal lengths: lower those copies in place. */
+static inline int s_copy(char *a, char *b, ftnlen la, ftnlen lb) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_constant_p(la) && __builtin_constant_p(lb) && la > 0 && lb > 0) {
+        size_t n = (size_t)(la < lb ? la : lb);
+        memmove(a, b, n);
+        if ((size_t)la > n) memset(a + n, ' ', (size_t)la - n);
+        return 0;
+    }
+#endif
+    return sctx_f2c_s_copy_rt(a, b, la, lb);
+}
+
+/* Most comparisons are decided by the first character. */
+static inline integer s_cmp(char *a0, char *b0, ftnlen la, ftnlen lb) {
+    if (la > 0 && lb > 0 && *a0 != *b0) {
+        return (integer)(unsigned char)*a0 - (integer)(unsigned char)*b0;
+    }
+    return sctx_f2c_s_cmp_rt(a0, b0, la, lb);
+}
 
 /* Per-context stateful f2c I/O builtins */
 integer f_open(SpiceContext *ctx, olist *a);

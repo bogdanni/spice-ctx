@@ -1213,6 +1213,12 @@ static void run_regressions(const char *tmp, int pid, const char *lsk, const cha
         };
         spice_spkw03(wctx, h, -203, 10, "J2000", 1000.0, 1200.0, "SEG_T3", 100.0, 2, 1, &c3[0][0][0], 1000.0);
         CHECK(!spice_failed(wctx));
+
+        /* Coefficients of this Type 2 record double as a one-state Type 5 segment with GM = 0
+         * (state, epoch, GM, count), which PROP2B rejects before writing any output. */
+        double c5[1][3][3] = {{ {1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {1100.0, 0.0, 1.0} }};
+        spice_spkw02(wctx, h, -204, 10, "J2000", 1000.0, 1200.0, "SEG_T5", 200.0, 1, 2, &c5[0][0][0], 1000.0);
+        CHECK(!spice_failed(wctx));
         spice_spkcls(wctx, h);
         CHECK(!spice_failed(wctx));
         spice_ctx_free(wctx);
@@ -1223,6 +1229,8 @@ static void run_regressions(const char *tmp, int pid, const char *lsk, const cha
         /* Check start, interior, exact boundary (1100), and exact end (1200, exercises recno clamp) */
         const double t_pts[4] = {1000.0, 1050.0, 1100.0, 1200.0};
         const double exp_x[4] = { 950.0, 1050.0, 1150.0, 1350.0};
+        SpiceInt t23_handle = 0;
+        SpiceDouble t23_descr[2][5];
         for (int b = 0; b < 2; b++) {
             SpiceInt body = (b == 0) ? -202 : -203;
             for (int k = 0; k < 4; k++) {
@@ -1243,6 +1251,19 @@ static void run_regressions(const char *tmp, int pid, const char *lsk, const cha
             spice_spkpvn(ctx, sh, descr, 1050.0, &ref_id, st, &ctr_id);
             CHECK(!spice_failed(ctx) && ctr_id == 10 && fabs(st[0] - 1050.0) < 1e-12);
 
+            /* Repeat: SPKSFS reuse interval (with a truncated ident) + SPKPVN state reuse */
+            {
+                SpiceInt sh2 = 0, ref2 = 0, ctr2 = 0;
+                SpiceDouble descr2[5], st2[6];
+                char ident2[4];
+                spice_spksfs(ctx, body, 1050.0, sizeof(ident2), &sh2, descr2, ident2, &sfound);
+                CHECK(!spice_failed(ctx) && sfound && sh2 == sh);
+                CHECK(memcmp(descr, descr2, sizeof(descr)) == 0 && strcmp(ident2, "SEG") == 0);
+                spice_spkpvn(ctx, sh2, descr2, 1050.0, &ref2, st2, &ctr2);
+                CHECK(!spice_failed(ctx) && ref2 == ref_id && ctr2 == ctr_id);
+                CHECK(memcmp(st, st2, sizeof(st)) == 0);
+            }
+
             spice_spkpvn(ctx, sh, descr, NAN, &ref_id, st, &ctr_id);
             CHECK(spice_failed(ctx));
             spice_reset(ctx);
@@ -1250,10 +1271,58 @@ static void run_regressions(const char *tmp, int pid, const char *lsk, const cha
             spice_spkpvn(ctx, sh, descr, 1.0e300, &ref_id, st, &ctr_id);
             CHECK(spice_failed(ctx));
             spice_reset(ctx);
+
+            t23_handle = sh;
+            memcpy(t23_descr[b], descr, sizeof(descr));
+        }
+
+        /* ERRACT=IGNORE signals errors without setting FAILED: such an evaluation must not be
+         * reused, neither while ignoring errors nor after errors are enabled again. */
+        {
+            SpiceInt sh = 0, ref_id = 0, ctr_id = 0, ic[6];
+            SpiceDouble descr[5], st[6];
+            char ident[41], act[8] = "IGNORE", smsg[41];
+            SpiceBoolean sfound = SPICEFALSE;
+            spice_spksfs(ctx, -204, 1050.0, sizeof(ident), &sh, descr, ident, &sfound);
+            CHECK(!spice_failed(ctx) && sfound);
+            memcpy(ic, descr + 2, sizeof(ic));
+            ic[3] = 5;          /* type */
+            ic[4] += 2;         /* skip MID, RADIUS */
+            ic[5] = ic[4] + 8;  /* 6 state + epoch + GM + count */
+            memcpy(descr + 2, ic, sizeof(ic));
+
+            spice_erract(ctx, "SET", sizeof(act), act);
+            for (int k = 0; k < 2; k++) {
+                for (int j = 0; j < 6; j++) st[j] = 100.0 + k;
+                spice_spkpvn(ctx, sh, descr, 1050.0, &ref_id, st, &ctr_id);
+                CHECK(!spice_failed(ctx));
+                for (int j = 0; j < 6; j++) CHECK(st[j] == 100.0 + k);
+            }
+            strcpy(act, "RETURN");
+            spice_erract(ctx, "SET", sizeof(act), act);
+            spice_spkpvn(ctx, sh, descr, 1050.0, &ref_id, st, &ctr_id);
+            CHECK(spice_failed(ctx));
+            spice_getmsg(ctx, "SHORT", sizeof(smsg), smsg);
+            CHECK(strcmp(smsg, "SPICE(NONPOSITIVEMASS)") == 0);
+            spice_reset(ctx);
         }
 
         spice_unload(ctx, spk23);
         CHECK(!spice_failed(ctx));
+        /* States evaluated from a closed file must not be served from the reuse cache.
+         * Skipped under ASan/UBSan: stock SPKR02/03 convert the unread record to INTEGER
+         * after DAFGDA fails on the closed handle, which UBSan reports. */
+#ifdef SPICE_CTX_TEST_ASAN
+        (void)t23_handle; (void)t23_descr;
+#else
+        for (int b = 0; b < 2; b++) {
+            SpiceInt ref_id = 0, ctr_id = 0;
+            SpiceDouble st[6];
+            spice_spkpvn(ctx, t23_handle, t23_descr[b], 1050.0, &ref_id, st, &ctr_id);
+            CHECK(spice_failed(ctx));
+            spice_reset(ctx);
+        }
+#endif
         unlink(spk23);
 
         /* frinfo_ cache invalidation on kernel-pool redefinition */
